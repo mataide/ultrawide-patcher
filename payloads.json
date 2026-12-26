@@ -7,7 +7,7 @@
       "name": "UW Patcher",
       "filename": "uw-patcher_v3.5.elf",
       "url": "https://github.com/mataide/ultrawide-patcher/releases/download/v3.5/uw-patcher_v3.5.elf",
-      "description": "Native ultrawide HDMI output (21:9 and 32:9). Firmware 13.xx, tested on 13.40 only. Stays running until the console restarts.",
+      "description": "Native ultrawide HDMI output (21:9 and 32:9).",
       "version": "v3.5",
       "category": "Utilities & Tools",
       "checksum": "15a4f736f7355a67c47bebfe3c258b744740e299503115e207d3eb5df0fde543",

@@ -1,4 +1,4 @@
-/* uw-patcher.c  --  native ultrawide HDMI for the PS5: the SceSysAvControl patch (v3.4: five sites), and
+/* uw-patcher.c  --  native ultrawide HDMI for the PS5: the SceSysAvControl patch (v3.5: five sites), and
  *                    a small local service that changes the HDMI mode for other programs
  *
  * Built twice from this one file:
@@ -73,8 +73,10 @@
 #include <ps5/mdbg.h>
 
 #define TARGET      "SceSysAvControl.elf"
-#define EXPECT_FW   0x13400002u
-#define VERSION     "v3.4"
+#define TESTED_FW   0x13400002u
+#define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
+#define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
+#define VERSION     "v3.5"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -214,12 +216,30 @@ static const uint8_t HOOK_CTX[HOOK_WIN] = {     /* site at +0x10 */
 extern unsigned long KERNEL_OFFSET_VMSPACE_P_ROOT;
 /* KERNEL_OFFSET_PROC_P_VMSPACE comes from <ps5/kernel.h> as const off_t. */
 
+/* v3.5: every other address and field this tool relies on, as code of firmware 0x13400002 that uses it
+ * (FNV-1a of the bytes). A 13.xx other than the tested one must have all of them, besides the bytes
+ * around the five sites, or nothing is written and no mode is changed: the cave jumps to 0x42c44d and
+ * 0x42c521, and v_mode decides whether the hook may be written. None of them overlaps a site. */
+#define ANCHOR_MAX 0x100
+static const struct { unsigned long va; unsigned len; uint64_t hash; const char *what; } anchors[] = {
+    { 0x42c360ul, 0xad, 0x71120beef92b0a75ull, "1440p function, before the hook" },
+    { 0x42c434ul, 0xfa, 0x24d46ad52fea6a00ull, "1440p function, after the hook" },
+    { 0x4007f0ul, 0x07, 0x72893b50461d84d5ull, "AvManager address" },
+    { 0x400e9aul, 0x07, 0x8dba0fce42210eceull, "monitor as reported +0x3720" },
+    { 0x40bfa1ul, 0x0d, 0xb7dd15b1b72c1008ull, "1440p confirmed +0x2cb0, monitor in use +0x3b20" },
+    { 0x40c512ul, 0x06, 0x0099ef1f81be306eull, "owner +0x8348" },
+    { 0x40c8fbul, 0x06, 0x09141399f9d2031full, "resolution setting +0x2c30" },
+    { 0x40d381ul, 0x17, 0x7ecc982a8ebbe834ull, "HDMI mode in use +0x4db8, +0x4e24" },
+};
+enum { ANCHORS = sizeof(anchors) / sizeof(anchors[0]) };
+
 typedef struct { char unused[45]; char message[3075]; } notify_t;
 int sceKernelSendNotificationRequest(int, notify_t *, size_t, int);
 
 static FILE *logfile;
 static pid_t target_pid = -1;
 static uint32_t fw;
+static int layout_ok;       /* set by apply_patch: the code is that of the tested firmware everywhere it matters */
 
 static long now_ms(void)
 {
@@ -288,6 +308,25 @@ static unsigned long read_mem(pid_t pid, unsigned long va, uint8_t *buf, unsigne
         if (t_copyout(pid, va + done, buf + done, n)) failed++;
     }
     return failed;
+}
+
+static uint64_t fnv1a(const uint8_t *bytes, size_t len)
+{
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < len; i++) hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+    return hash;
+}
+
+/* One bit per anchor that is there. */
+static unsigned check_anchors(void)
+{
+    unsigned found = 0;
+    for (int i = 0; i < ANCHORS; i++) {
+        uint8_t now[ANCHOR_MAX];
+        if (!read_mem(target_pid, anchors[i].va, now, anchors[i].len) && fnv1a(now, anchors[i].len) == anchors[i].hash)
+            found |= 1u << i;
+    }
+    return found;
 }
 
 /* ---- vm_map_entry covering 0x43e000 --------------------------------------
@@ -481,6 +520,7 @@ static void roll_back(struct site *st, const struct mapinfo *mi)
  * patcher also when only the 1440p menu hook was left out because 1440p is selected).
  * Nothing is written unless firmware, process, mapping, AvManager and the context of all
  * five sites match, and every site holds either its original or its patched bytes.
+ * On a 13.xx that is not the tested one, all of anchors[] must match too.
  *
  * Order. Patch: 1, 2, 3, cave, hook: the hook never points at a cave that isn't there.
  * Unpatch: hook, cave, 1, 2, 3: the cave is only wiped once nothing jumps to it. */
@@ -516,7 +556,8 @@ static int apply_patch(void)
     menu_skipped = 0;
     mkdir(OUT, 0777);
     fw = kernel_get_fw_version();
-    int fw_ok = (fw == EXPECT_FW);
+    int fw_ok = (fw >> 24 == FW_MAJOR), tested = (fw == TESTED_FW);
+    layout_ok = 0;
 
     find_target();
     int pid_ok = (target_pid >= 0);
@@ -544,6 +585,10 @@ static int apply_patch(void)
     int sites_in_map = map_match;
     for (int k = 0; k < SITES; k++)
         if (sites[k].addr < mi.start || sites[k].addr + sites[k].len > mi.end) sites_in_map = 0;
+
+    const unsigned anchors_found = pid_ok ? check_anchors() : 0;
+    const int anchors_ok = anchors_found == (1u << ANCHORS) - 1;
+    layout_ok = anchors_ok && all_ctx && map_match;
 
     if (pid_ok && !read_mem(target_pid, AVMGR_VA, avbuf, AVMGR_DUMP_LEN)) {
         have_av = 1;
@@ -586,8 +631,10 @@ static int apply_patch(void)
         if (!st->is_orig && !st->is_patched) states_ok = 0;
     }
 
-    int preflight_ok = fw_ok && pid_ok && have_text && all_ctx &&
+    int preflight_ok = fw_ok && (tested || layout_ok) && pid_ok && have_text && all_ctx &&
                        map_match && sites_in_map && have_av && states_ok;
+    say("firmware 0x%08x: %s, anchors=0x%02x %s", fw, tested ? "tested" : fw_ok ? "13.xx, not tested" : "not 13.xx",
+        anchors_found, anchors_ok ? "all there" : "NOT all there");
     say("preflight: fw=%d pid=%d text=%d ctx=%d%d%d%d%d map=%d av=%d states=%d v_mode=%d 1440p_confirmed=%d -> %s",
         fw_ok, pid_ok, have_text, ctx_ok[0], ctx_ok[1], ctx_ok[2], ctx_ok[3], ctx_ok[4], map_match, have_av,
         states_ok, v_mode, confirmed, preflight_ok ? "OK" : "ABORT");
@@ -599,8 +646,8 @@ static int apply_patch(void)
     }
 
     if (!preflight_ok) {
-        verdict = (!states_ok && fw_ok && pid_ok && have_text && all_ctx)
-                  ? "ABORTED_UNEXPECTED_SITE" : "ABORTED_PREFLIGHT";
+        verdict = (!states_ok && fw_ok && (tested || layout_ok) && pid_ok && have_text && all_ctx)
+                  ? "ABORTED_UNEXPECTED_SITE" : fw_ok && !tested && !layout_ok ? "ABORTED_OTHER_CODE" : "ABORTED_PREFLIGHT";
     } else {
         int need = 0, failed = 0;
         for (int i = 0; i < SITES && !failed; i++) {
@@ -697,7 +744,16 @@ static int apply_patch(void)
             fprintf(f, "Action: patch 0x43e003, 0x43fcc8, 0x433c5c, cave 0x49b384, hook 0x42c41d, in this order.\n");
 #endif
             fprintf(f, "This step makes no mode change and touches no /dev/hdmi.\n\n");
-            fprintf(f, "  [%s] firmware == 0x%08x (got 0x%08x)\n", fw_ok ? "PASS" : "FAIL", EXPECT_FW, fw);
+            fprintf(f, "  [%s] firmware 13.xx (got 0x%08x, %s)\n", fw_ok ? "PASS" : "FAIL", fw, tested ? "tested" : "NOT TESTED");
+            for (int i = 0; i < ANCHORS; i++) {
+                const int there = anchors_found >> i & 1;
+                uint8_t now[ANCHOR_MAX];
+                fprintf(f, "  [%s] 0x%lx %s\n", there ? "PASS" : tested ? "NOTE" : "FAIL", anchors[i].va, anchors[i].what);
+                if (there || !pid_ok || read_mem(target_pid, anchors[i].va, now, anchors[i].len)) continue;
+                fprintf(f, "         found:");
+                for (unsigned k = 0; k < anchors[i].len && k < 24; k++) fprintf(f, " %02x", now[k]);
+                fprintf(f, "\n");
+            }
             fprintf(f, "  [%s] " TARGET " located by name (pid=%d)\n", pid_ok ? "PASS" : "FAIL", target_pid);
             fprintf(f, "  [%s] site 1 window readable\n", have_text ? "PASS" : "FAIL");
             for (int k = 0; k < SITES; k++)
@@ -723,7 +779,14 @@ static int apply_patch(void)
     }
 
     say("patch: %s (wrote=%s), report in " OUT, verdict, wrote_any ? "yes" : "no");
-    if (menu_skipped) {
+    if (!fw_ok) {
+        notify(TOOL " " VERSION ": needs firmware 13.xx. Nothing was changed");
+    } else if (!tested && !layout_ok) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), TOOL " " VERSION ": firmware %x.%02x is not compatible, nothing was changed. "
+                 "Please report it with " OUT "/summary.txt: " REPORT_URL, fw >> 24, fw >> 16 & 0xff);
+        notify(msg);
+    } else if (menu_skipped) {
         notify(TOOL ": 1440p menu hook skipped. Set 2160p or 1080p in Settings and load " TOOL " again");
     } else if (!overall_pass || wrote_any) {
         char msg[256];
@@ -786,6 +849,9 @@ static int (*av_init)(void);
 static int (*av_change)(uint64_t device, const void *audio, const void *video, uint64_t options);
 static int ipmi_handle = -1, setting_handle = -1, load_result = -1, init_result = -1;
 
+/* The addresses in this file are the ones of the firmware that is running. */
+static int addresses_ok(void) { return fw == TESTED_FW || (fw >> 24 == FW_MAJOR && layout_ok); }
+
 static void backend_log(const char *line) { say("%s", line); }
 
 /* libSceIpmi first: libSceAvSetting's imports from it are bound as that one loads, and its first
@@ -827,7 +893,7 @@ static int load_libraries(void)
 
 static int backend_init(void)
 {
-    if (fw != EXPECT_FW) return -1;
+    if (!addresses_ok()) return -1;
     if ((load_result = load_libraries()) != 0) return load_result;
     return init_result = av_init();
 }
@@ -846,7 +912,7 @@ static int backend_change(const struct uw_mode *mode)
 static int backend_patch_check(void)
 {
     uint8_t text[TEXT_LEN];
-    if (fw != EXPECT_FW) return 0;
+    if (!addresses_ok()) return 0;
     if (target_pid < 0 || read_mem(target_pid, TEXT_START, text, TEXT_LEN)) {
         find_target();      /* the service may have started again, unpatched */
         if (target_pid < 0 || read_mem(target_pid, TEXT_START, text, TEXT_LEN)) return -1;
@@ -876,7 +942,7 @@ static int backend_patch(void)
 static int backend_active(void)
 {
     uint8_t packed[8];
-    if (fw != EXPECT_FW || target_pid < 0 || read_mem(target_pid, AVMGR_VA + AVMGR_PACKED, packed, sizeof(packed)))
+    if (!addresses_ok() || target_pid < 0 || read_mem(target_pid, AVMGR_VA + AVMGR_PACKED, packed, sizeof(packed)))
         return -1;
     return packed[1] <= 96 && rd32(packed + 4) ? packed[1] : -1;
 }
@@ -885,7 +951,7 @@ static int backend_active(void)
 static void __attribute__((unused)) log_output(void)
 {
     static uint8_t av[AVMGR_DUMP_LEN];
-    if (fw != EXPECT_FW || target_pid < 0 || read_mem(target_pid, AVMGR_VA, av, sizeof(av))) {
+    if (!addresses_ok() || target_pid < 0 || read_mem(target_pid, AVMGR_VA, av, sizeof(av))) {
         say("  output        : can't be read");
         return;
     }
@@ -927,7 +993,7 @@ static int diag_av_ok;
 static void diag_read(void)
 {
     diag_site_ok = diag_site2_ok = diag_site3_ok = diag_cave_ok = diag_hook_ok = diag_av_ok = 0;
-    if (fw != EXPECT_FW) return;
+    if (!addresses_ok()) return;
     if (target_pid < 0) find_target();
     if (target_pid < 0) return;
     diag_site_ok = !read_mem(target_pid, PATCH_SITE, diag_site, sizeof(diag_site));
@@ -1088,10 +1154,10 @@ int main(void)
 
     patched = apply_patch();
     uw.ops = &backend;
-    load_result = fw == EXPECT_FW ? load_libraries() : -1;
+    load_result = addresses_ok() ? load_libraries() : -1;
     if (!load_result) (void)uw_connect(uw_now() + 15000);   /* it may wait 10 s for the boot to end */
     say(TOOL " " VERSION " status");
-    say("  firmware      : 0x%08x%s", fw, fw == EXPECT_FW ? "" : " (not 0x13400002: no mode can be changed)");
+    say("  firmware      : 0x%08x%s", fw, fw == TESTED_FW ? "" : addresses_ok() ? " (not tested, same code as 0x13400002)" : " (other code than 0x13400002: no mode can be changed)");
     say("  patch         : %s", patched ? "in place (0x43e003 EB 0C, 0x43fcc8 F7, 0x433c5c 02)" : "NOT in place");
     say("  1440p menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x42c41d jmp)" :
         menu_skipped ? "hook SKIPPED, 1440p is selected: switch to 2160p or 1080p and load uw-patcher again" : "NOT patched");
@@ -1102,6 +1168,11 @@ int main(void)
 
     snprintf(text, sizeof(text), TOOL " " VERSION ": patch=%s ipmi=%s menu1440p=%s, 127.0.0.1:%d", patched ? "ok" : "FAILED",
              uw.ipmi ? "ok" : "FAILED", menu_hook_in_place() ? "on" : menu_skipped ? "skipped" : "off", UW_PORT);
+    if (fw != TESTED_FW && addresses_ok()) {
+        const size_t used = strlen(text);
+        snprintf(text + used, sizeof(text) - used, ". Firmware %x.%02x is not tested: please report how it goes, " REPORT_URL,
+                 fw >> 24, fw >> 16 & 0xff);
+    }
     notify(text);
     result = uw_server(&backend);
     say("ending: %s", result ? "the port is taken" : "asked to quit");

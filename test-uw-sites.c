@@ -16,7 +16,7 @@ static int checks, failed;
 #define PID 77
 #define AV_SIZE 0x9000ul
 static uint8_t text_mem[0xa4000], before[0xa4000], av_mem[AV_SIZE];
-static uint32_t firmware = EXPECT_FW;
+static uint32_t firmware = TESTED_FW;
 static int process_there = 1, av_there = 1;
 static unsigned long map_end = TEXT_MAP_END;
 static unsigned long writes[64];
@@ -112,6 +112,8 @@ static void put(unsigned long at, const void *bytes, size_t len) { memcpy(real(a
 static void fresh(void)
 {
     memset(text_mem, 0x90, sizeof(text_mem));
+    for (size_t i = 0; i < sizeof(REAL_ANCHORS) / sizeof(REAL_ANCHORS[0]); i++)
+        put(REAL_ANCHORS[i].at, REAL_ANCHORS[i].bytes, REAL_ANCHORS[i].len);
     put(0x43dff0, REAL_1, sizeof(REAL_1));
     put(0x43fcb0, REAL_2, sizeof(REAL_2));
     put(0x433c48, REAL_3, sizeof(REAL_3));
@@ -120,7 +122,7 @@ static void fresh(void)
     memset(av_mem, 0, sizeof(av_mem));
     set_av(AVMGR_V_MODE, 4);
     set_av(AVMGR_1440P_CONFIRMED, 1);
-    firmware = EXPECT_FW;
+    firmware = TESTED_FW;
     process_there = av_there = 1;
     map_end = TEXT_MAP_END;
     bad_write_at = bad_write_once = 0;
@@ -175,6 +177,41 @@ static void refusals(void (*state)(void))
 }
 static void nothing(void) { }
 static void all_five(void) { core(); menu(); }
+static void on_1320(void) { firmware = 0x13200000; }
+static void all_five_on_1320(void) { all_five(); on_1320(); }
+
+/* v3.5: another 13.xx is patched when all the code that matters is the known one, else left alone. */
+static void other_firmware(void (*state)(void))
+{
+    static const uint32_t same_code[] = { 0x13000000, 0x13200000, 0x13420000, 0x13600001 };
+    static const uint32_t never[] = { 0x12700000, 0x12ffffff, 0x14000000, 0 };
+    int refused = 0, tried = 0, tested_goes_on = 0;
+    CHECK(sizeof(REAL_ANCHORS) / sizeof(REAL_ANCHORS[0]) == ANCHORS);
+    for (int i = 0; i < 4; i++) {
+        fresh(); state(); firmware = same_code[i];
+        CHECK(run() && as_wanted() && !unsafe && layout_ok);
+        CHECK(run() && untouched());
+        fresh(); state(); firmware = never[i];
+        CHECK(!run() && untouched() && strstr(told, "needs firmware 13.xx"));
+    }
+    for (int i = 0; i < ANCHORS; i++) {
+        CHECK(REAL_ANCHORS[i].at == anchors[i].va && REAL_ANCHORS[i].len == anchors[i].len && anchors[i].len <= ANCHOR_MAX);
+        for (unsigned long k = 0; k < anchors[i].len; k++) {
+            fresh(); state(); firmware = 0x13200000;
+            *real(anchors[i].va + k, 1) ^= 0x01;
+            tried++;
+            refused += !run() && untouched() && !layout_ok && strstr(told, "13.20 is not compatible") && strstr(told, REPORT_URL);
+#ifndef UNPATCH
+            CHECK(backend_patch_check() == 0 && backend_active() == -1 && backend_init() == -1 && !backend_menu_ultrawide());
+#endif
+            if (k) continue;
+            fresh(); state();
+            *real(anchors[i].va, 1) ^= 0x01;
+            tested_goes_on += run();        /* on the tested firmware they are only noted */
+        }
+    }
+    CHECK(tried == 485 && refused == tried && tested_goes_on == ANCHORS);
+}
 
 int main(void)
 {
@@ -201,6 +238,10 @@ int main(void)
     }
     refusals(all_five);
     refusals(nothing);
+    refusals(all_five_on_1320);
+    refusals(on_1320);
+    expect_original();
+    other_firmware(all_five);
     printf("test-uw-sites (unpatcher): %d checks, %d failed\n", checks, failed);
 #else
     char line[512];
@@ -245,11 +286,15 @@ int main(void)
     }
     refusals(nothing);
     refusals(all_five);
+    refusals(on_1320);
+    refusals(all_five_on_1320);
+    expect_patched();
+    other_firmware(nothing);
 
     /* The log and STATUS. */
     fresh(); set_av(AVMGR_V_MODE, 19);
     find_target();
-    fw = EXPECT_FW;
+    fw = TESTED_FW;
     backend_status_extra(line, sizeof(line));
     CHECK(strstr(line, " s4=cc s5=orig vm=19 c1440=1 ") && strlen(line) + 90 < 383);
     all_five(); memset(av_mem, 0xff, sizeof(av_mem));                   /* the longest it gets */

@@ -1,0 +1,4 @@
+# Builds go in GitHub releases
+/builds/
+*.elf
+*.bak

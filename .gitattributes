@@ -1,0 +1,4 @@
+# The build runs in Linux or WSL
+*.sh text eol=lf
+# icons.json is made from their exact bytes
+*.svg text eol=lf

@@ -92,6 +92,30 @@ A mode change takes about 4 seconds, so allow 14 seconds for a reply. Keep prese
 
 [`uw_hdmi_client.h`](uw_hdmi_client.h) does this for you: one header, C99 or C++, MIT licensed. [UW-DAEMON-PROTOCOL.md](UW-DAEMON-PROTOCOL.md) has every command and error.
 
+### Drawing in 3440x1440
+
+By default the console refuses a 3440x1440 framebuffer, even while it sends 3440x1440 to the monitor: `sceVideoOutRegisterBuffers2` returns `0x80290005` and the log says `Buffer Resolution Error`. UW Patcher doesn't change this. You can, from your own title.
+
+The check is in `libSceVideoOut.sprx`, which is loaded in your process. Its table of sizes already has the ultrawide ones, switched off by one byte of the library's writable data. On firmware 13.40, as offsets from the library's base:
+
+| Offset | What is there |
+|---|---|
+| `0x120f0` | `sceVideoOutGetResolutionStatus` |
+| `0x16630` | `sceVideoOutIsOutputSupported` |
+| `0x11dc0` | `sceVideoOutConfigureOutput` |
+| `0x26d05` | the text `[VideoOut] Buffer Resolution Error: %dx%d` |
+| `0x26fa8` | `uint32_t` table: `3840,1600,12, 3440,1440,12, 2560,1080,12, 3840,1080,13` |
+| `0x30084` | the byte: 0 is off, 1 allows 3440x1440, 2560x1080 and 3840x1600 |
+
+1. Get the base from the address of one export, and check that the other two are where the table says. Do this first: reading a wrong address can crash your title.
+2. Compare the text and the table of sizes, and check that the byte is 0 or 1. If anything differs, it is another version of the library: write nothing.
+3. Write 1 to the byte, after `sceVideoOutOpen` and before you register the framebuffers.
+4. Register them at 3440x1440. The row pitch is 3456 pixels.
+5. If the console still refuses, register 3840x2160 and stretch your picture over all of it, without black bars. The console squeezes it back to 21:9.
+
+With a 3440x1440 signal, `sceVideoOutGetResolutionStatus` reports 3840x1607, not 3440x1440.
+
+
 ## Build
 
 You need Linux or WSL, a C and C++ compiler with sanitizers, and the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk):

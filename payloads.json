@@ -5,24 +5,24 @@
     {
       "id": "uw-patcher",
       "name": "UW Patcher",
-      "filename": "uw-patcher_v3.6.elf",
-      "url": "https://github.com/mataide/ultrawide-patcher/releases/download/v3.6/uw-patcher_v3.6.elf",
+      "filename": "uw-patcher_v3.7.elf",
+      "url": "https://github.com/mataide/ultrawide-patcher/releases/download/v3.7/uw-patcher_v3.7.elf",
       "description": "Native ultrawide HDMI output (21:9 and 32:9). Firmware 13.xx, tested on 13.40 only. Stays running until the console restarts.",
-      "version": "v3.6",
+      "version": "v3.7",
       "category": "Utilities & Tools",
-      "checksum": "e16c56d0ff10371d0ee06a9fc9a430a4fb0a845725e57abc102233af07a08e19",
+      "checksum": "76c47482f4412352c813cc95be72b199e903a7b0fffb42afd51e519a0c8ea77e",
       "icon_key": "uw-patcher",
       "source": "https://github.com/mataide/ultrawide-patcher"
     },
     {
       "id": "uw-unpatcher",
       "name": "UW Unpatcher",
-      "filename": "uw-unpatcher_v3.6.elf",
-      "url": "https://github.com/mataide/ultrawide-patcher/releases/download/v3.6/uw-unpatcher_v3.6.elf",
+      "filename": "uw-unpatcher_v3.7.elf",
+      "url": "https://github.com/mataide/ultrawide-patcher/releases/download/v3.7/uw-unpatcher_v3.7.elf",
       "description": "Stops UW Patcher and undoes its changes without restarting the console. Firmware 13.xx, tested on 13.40 only.",
-      "version": "v3.6",
+      "version": "v3.7",
       "category": "Utilities & Tools",
-      "checksum": "087e95e136931fb818eb72f4eaa6e41e199c8e06e3047c06de25b2c272f75474",
+      "checksum": "bf0c341f2e6ea436ae929491940035a42e7086accb450f845f52c6bf939af44c",
       "icon_key": "uw-unpatcher",
       "source": "https://github.com/mataide/ultrawide-patcher"
     }

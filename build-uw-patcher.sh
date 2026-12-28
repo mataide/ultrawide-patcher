@@ -20,6 +20,8 @@ flags=(-Wall -Wextra -Werror -O1 -g -pthread)
 for check in address,undefined thread; do
     cc -std=gnu11 "${flags[@]}" -fsanitize=$check -fno-sanitize-recover=all test-uw-daemon.c -o "$work/test"
     setarch -R "$work/test"
+    cc -std=gnu11 "${flags[@]}" -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all test-uw-label.c -o "$work/label"
+    setarch -R "$work/label"
     for tool in "" -DUNPATCH; do
         cc -std=gnu11 "${flags[@]}" $tool -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all test-uw-sites.c -o "$work/sites"
         setarch -R "$work/sites"

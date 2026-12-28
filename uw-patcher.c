@@ -69,6 +69,7 @@
 #include <sys/types.h>
 #include <sys/user.h>
 
+#include <pthread.h>
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 
@@ -76,7 +77,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.6"
+#define VERSION     "v3.7"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -246,6 +247,7 @@ typedef struct { char unused[45]; char message[3075]; } notify_t;
 int sceKernelSendNotificationRequest(int, notify_t *, size_t, int);
 
 static FILE *logfile;
+static pthread_mutex_t say_lock = PTHREAD_MUTEX_INITIALIZER; /* v3.7: label watcher thread logs too */
 static pid_t target_pid = -1;
 static uint32_t fw;
 static int layout_ok;       /* set by apply_patch: the code is that of the tested firmware everywhere it matters */
@@ -260,6 +262,7 @@ static long now_ms(void)
 __attribute__((format(printf, 1, 2))) static void say(const char *fmt, ...)
 {
     va_list args;
+    pthread_mutex_lock(&say_lock);
     if (logfile) {
         fprintf(logfile, "[%8ld ms] ", now_ms());
         va_start(args, fmt);
@@ -269,6 +272,7 @@ __attribute__((format(printf, 1, 2))) static void say(const char *fmt, ...)
         fflush(logfile);
         fsync(fileno(logfile));
     }
+    pthread_mutex_unlock(&say_lock);
 }
 
 static void notify(const char *text)
@@ -1107,10 +1111,7 @@ static int backend_menu_ultrawide(void)
     return menu_hook_in_place() && read_v_mode() == V_MODE_1080I;
 }
 
-static void backend_tick(void)
-{
-    if (fw == TESTED_FW) uw_label_tick(0);
-}
+/* v3.7: the label watcher runs on its own thread (uw_label_start); no server tick. */
 
 static void backend_status_extra(char *out, size_t size)
 {
@@ -1120,7 +1121,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_nheld ? "ok" : "watch") : "off");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=37" : "watch lblv=37") : "off lblv=37");
         return;
     }
     snprintf(out, size,
@@ -1140,7 +1141,7 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_nheld ? "ok" : "watch") : "off");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=37" : "watch lblv=37") : "off lblv=37");
 }
 
 static void open_log(void)
@@ -1158,7 +1159,6 @@ int main(void)
         .change = backend_change, .active = backend_active, .log = backend_log,
         .diag = backend_diag, .status_extra = backend_status_extra,
         .menu_ultrawide = backend_menu_ultrawide,
-        .tick = backend_tick, .tick_ms = 250,
     };
     int result, patched;
     char text[256];
@@ -1172,12 +1172,12 @@ int main(void)
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.6 daemon is running (STATUS lacks lbl=), ask it to quit
+    /* One at a time. If an older pre-v3.7 daemon (STATUS lacks lblv=37) is running (STATUS lacks lbl=), ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
         int is_v36 = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lbl=") != NULL);
+                      strstr(uw_hdmi_last()->line, "lblv=37") != NULL);
         if (!is_v36) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);
@@ -1205,7 +1205,7 @@ int main(void)
     syscall(SYS_thr_set_name, -1, "uw-patcher.elf");
 
     patched = apply_patch();
-    if (fw == TESTED_FW) uw_label_tick(1);
+    if (fw == TESTED_FW) uw_label_start();
     else say("label: skipped on firmware 0x%08x (NPXS40008 offsets are 0x%08x only)", fw, TESTED_FW);
     uw.ops = &backend;
     load_result = addresses_ok() ? load_libraries() : -1;
@@ -1215,7 +1215,7 @@ int main(void)
     say("  patch         : %s", patched ? "in place (0x43e003 EB 0C, 0x43fcc8 F7, 0x433c5c 02)" : "NOT in place");
     say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x42cac1 jmp)" :
         menu_skipped ? "hook SKIPPED, 1080i is selected: switch to 2160p/1440p/1080p and load uw-patcher again" : "NOT patched");
-    say("  label daemon  : %s (held=%d)", fw == TESTED_FW ? "active (1080i -> 3440x1440, 1440p untouched)" : "off (fw mismatch)", uwl_nheld);
+    say("  label daemon  : %s (ok=%d, watcher thread)", fw == TESTED_FW ? "active (1080i -> 3440x1440, 1440p untouched)" : "off (fw mismatch)", uwl_label_ok);
     say("  libSceIpmi    : %s (0x%08x)", ipmi_handle >= 0 ? "loaded" : "NOT loaded", (unsigned)ipmi_handle);
     say("  SceAvSetting  : %s (load 0x%08x, sceAvSettingInit 0x%08x)", uw.ipmi ? "connected" : "NOT connected",
         (unsigned)load_result, (unsigned)init_result);
@@ -1223,7 +1223,7 @@ int main(void)
 
     snprintf(text, sizeof(text), TOOL " " VERSION ": patch=%s ipmi=%s menu1080i=%s lbl=%s, 127.0.0.1:%d", patched ? "ok" : "FAILED",
              uw.ipmi ? "ok" : "FAILED", menu_hook_in_place() ? "on" : menu_skipped ? "skipped" : "off",
-             fw == TESTED_FW ? (uwl_nheld ? "ok" : "watch") : "off", UW_PORT);
+             fw == TESTED_FW ? (uwl_label_ok ? "ok" : "watch") : "off", UW_PORT);
     if (fw != TESTED_FW && addresses_ok()) {
         const size_t used = strlen(text);
         snprintf(text + used, sizeof(text) - used, ". Firmware %x.%02x is not tested: please report how it goes, " REPORT_URL,

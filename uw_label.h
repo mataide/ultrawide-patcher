@@ -31,7 +31,9 @@
 #define UWL_PAYLOAD_PAGE_OFF 0xb30ul
 #define UWL_ARENA_START      0x200000000ul
 #define UWL_ARENA_END        0x300000000ul
+#ifndef UWL_LEGACY_PORT
 #define UWL_LEGACY_PORT      9441
+#endif
 #define UWL_CHUNK            0x100000ul
 #define UWL_RESCAN_MS        500
 #define UWL_VERIFY_MS        250
@@ -42,7 +44,7 @@
 #define UWL_MAX_FAIL         16
 
 #define UWL_NSITES           9
-#define UWL_SITE_MAX         32
+#define UWL_SITE_MAX         64
 
 /* Hermes v89 header of NPXS40008 at payload +0, and a second signature at payload +0x1000. */
 static const uint8_t UWL_SIG1[32] = {
@@ -100,14 +102,30 @@ static const struct uwl_site uwl_sites[UWL_NSITES] = {
         0x0b, 0x76, 0x09, 0x08, 0x06, 0x09, 0x76, 0x05, 0x08, 0x02, 0x06, 0x08, 0x00, 0x05 },
       { 0x77, 0x02, 0x77, 0x00, 0x8e, 0x1a, 0x0a, 0x71, 0x0a, 0x0e, 0x12, 0xba, 0x13, 0x0a, 0x08, 0x76,
         0x00, 0x71, 0x0a, 0xd3, 0x12, 0xbc, 0x09, 0x0a, 0x0b, 0x76, 0x02, 0x08, 0x02, 0x02 }, { 0 }, 0 },
-    /* 7: #10687 +0x8f supported branch: read a0.props.label directly */
+    /* 7: #10687 +0x8f supported branch. v3.7: Jmp +0x12 to the routine at +0xa1 (v3.6 read a0.props.label,
+     *    which #10675 had already computed when module 867 was evaluated). legacy = v3.6 form. */
     { "fn10687_lbl", 0x2fa0fful, 10,
       { 0x34, 0x01, 0x07, 0x08, 0x05, 0x51, 0x05, 0x01, 0x07, 0x08 },
-      { 0x34, 0x01, 0x03, 0x01, 0xc5, 0x34, 0x05, 0x01, 0x00, 0xa1 }, { 0 }, 0 },
-    /* 8: #10687 +0xa1 unsupported branch: read a0.props.label directly */
-    { "fn10687_unsup", 0x2fa111ul, 19,
-      { 0x2e, 0x01, 0x00, 0x02, 0x34, 0x02, 0x01, 0x07, 0x11, 0x34, 0x01, 0x02, 0x08, 0x05, 0x51, 0x08, 0x01, 0x02, 0x08 },
-      { 0x34, 0x02, 0x03, 0x01, 0xc5, 0x34, 0x08, 0x02, 0x00, 0xa1, 0x08, 0x02, 0x02, 0x08, 0x01, 0x01, 0x08, 0x09, 0x09 }, { 0 }, 0 },
+      { 0x8c, 0x12, 0x07, 0x08, 0x05, 0x51, 0x05, 0x01, 0x07, 0x08 },
+      { 0x34, 0x01, 0x03, 0x01, 0xc5, 0x34, 0x05, 0x01, 0x00, 0xa1 }, 10 },
+    /* 8: #10687 +0xa1..+0xe0 (unsupported branch + rest of that branch, 64 bytes). v3.7 routine, reached
+     *    from both branches (supported jumps here, unsupported falls through from +0x9b):
+     *      r1 = 'msgid_1080i'; if (r1 !== r8 (props._msgId)) goto L;
+     *      r5 = string4515 ('3440x1440'); goto +0xe1;
+     *    L: r2 = a0.props; r5 = r2.label;  (fall through to +0xe1)
+     *    so the label is decided at fetch/render time from _msgId, not from the cached props.label.
+     *    legacy = v3.6 form (19 bytes props.label + original tail). */
+    { "fn10687_unsup", 0x2fa111ul, 64,
+      { 0x2e, 0x01, 0x00, 0x02, 0x34, 0x02, 0x01, 0x07, 0x11, 0x34, 0x01, 0x02, 0x08, 0x05, 0x51, 0x08, 0x01, 0x02, 0x08,
+        0x2e, 0x01, 0x00, 0x02, 0x34, 0x09, 0x01, 0x07, 0x11, 0x34, 0x02, 0x09, 0x08, 0x05, 0x71, 0x01, 0x7e, 0x37, 0x51, 0x01, 0x02, 0x09, 0x01,
+        0x03, 0x02, 0x3e, 0x02, 0x08, 0x58, 0x48, 0x3e, 0x02, 0x01, 0xcc, 0x4b, 0x71, 0x01, 0xfa, 0x0b, 0x52, 0x05, 0x06, 0x07, 0x01, 0x02 },
+      { 0x71, 0x01, 0x0e, 0x12, 0xbc, 0x32, 0x01, 0x08, 0x71, 0x05, 0xa3, 0x11, 0x8c, 0x34, 0x51, 0x08, 0x01, 0x02, 0x08,
+        0x2e, 0x01, 0x00, 0x02, 0x34, 0x09, 0x01, 0x07, 0x11, 0x34, 0x02, 0x09, 0x08, 0x05, 0x71, 0x01, 0x7e, 0x37, 0x51, 0x01, 0x02, 0x09, 0x01,
+        0x03, 0x02, 0x3e, 0x02, 0x08, 0x58, 0x48, 0x3e, 0x02, 0x01, 0xcc, 0x4b,
+        0x34, 0x02, 0x03, 0x01, 0xc5, 0x34, 0x05, 0x02, 0x00, 0xa1 },
+      { 0x34, 0x02, 0x03, 0x01, 0xc5, 0x34, 0x08, 0x02, 0x00, 0xa1, 0x08, 0x02, 0x02, 0x08, 0x01, 0x01, 0x08, 0x09, 0x09,
+        0x2e, 0x01, 0x00, 0x02, 0x34, 0x09, 0x01, 0x07, 0x11, 0x34, 0x02, 0x09, 0x08, 0x05, 0x71, 0x01, 0x7e, 0x37, 0x51, 0x01, 0x02, 0x09, 0x01,
+        0x03, 0x02, 0x3e, 0x02, 0x08, 0x58, 0x48, 0x3e, 0x02, 0x01, 0xcc, 0x4b, 0x71, 0x01, 0xfa, 0x0b, 0x52, 0x05, 0x06, 0x07, 0x01, 0x02 }, 64 },
 };
 
 /* Patch order: data sites & legacy 1440p cleanup first, new bytecode last.
@@ -656,6 +674,352 @@ static void __attribute__((unused)) uw_label_tick(int force_log)
     uwl_nseen = uwl_ncur;
 }
 
+
+/* ======================= v3.7 label watcher (dedicated thread) =======================
+ *
+ * v3.6 ran the watcher as a 250 ms tick on the 9440 server thread and decided "evicted" from the
+ * vm_map (uwl_base_in_rw). Its scan read 32 bytes per 4 KB page (one mdbg_copyout syscall each), and
+ * kept scanning after the match, so the first patch came ~10 s after the watcher started and every
+ * re-detection ~8-9 s after an "evicted".
+ *
+ * v3.7:
+ *  - own thread, never blocked by the server, SceSysAvControl or AvSetting calls;
+ *  - residency is decided only by the bytes at the candidate base (SIG1 at +0, SIG2 at +0x1000),
+ *    checked every UWL_POLL_US; no vm_map walk and no eviction heuristic while a copy is held;
+ *  - scans read UWL_CHUNK (1 MB) per syscall and stop at the first match;
+ *  - timing diagnostics: first sighting -> patched, scan duration, poll gaps, loop cost.
+ */
+#include <pthread.h>
+
+#define UWL_POLL_US        20000   /* held copy: check its bytes every 20 ms */
+#define UWL_SEARCH_US      50000   /* no copy held: targeted scan cadence */
+#define UWL_FULL_EVERY_MS  200     /* no copy held: full scan at most every 200 ms (chunked reads) */
+#define UWL_PID_CHECK_MS   1000
+#define UWL_SUMMARY_MS     60000
+#define UWL_MAX_COPIES     4
+
+struct uwl_copy {
+    unsigned long base;
+    long seen_ms;          /* when the signature was first seen after being absent */
+    int patched;           /* all sites verified patched */
+    int bad_logged;
+};
+
+static struct uwl_copy uwl_copies[UWL_MAX_COPIES];
+static int uwl_ncopies;
+static volatile int uwl_label_ok;          /* read by the server thread for STATUS */
+static volatile int uwl_thread_started;
+static long uwl_stat_polls, uwl_stat_scans, uwl_stat_full, uwl_stat_max_loop_us, uwl_stat_max_gap_ms;
+static long uwl_stat_last_poll_ms, uwl_stat_summary_ms;
+static unsigned long uwl_stat_scan_bytes;
+static long uwl_last_full_scan_ms = -1000000;
+static long uwl_last_pid_check_ms;
+static int uwl_gone_logged;
+
+static long uwl_mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static void uwl_sleep_us(long us)
+{
+    struct timespec t = { us / 1000000, (us % 1000000) * 1000 };
+    nanosleep(&t, NULL);
+}
+
+/* Classify one site: 0 = target (patched when patching), 1 = known other form, -1 = unexpected/unreadable. */
+static int uwl_site_class(pid_t pid, unsigned long base, int s, int unpatch)
+{
+    uint8_t cur[UWL_SITE_MAX];
+    const struct uwl_site *st = &uwl_sites[s];
+    if (uwl_read_mem(pid, base + st->off, cur, st->len)) return -1;
+    const uint8_t *want = unpatch ? st->orig : st->patched;
+    if (memcmp(cur, want, st->len) == 0) return 0;
+    if (memcmp(cur, st->orig, st->len) == 0 || memcmp(cur, st->patched, st->len) == 0) return 1;
+    if (st->legacy_len == st->len && memcmp(cur, st->legacy, st->len) == 0) return 1;
+    return -1;
+}
+
+/* Returns number of sites not yet at target, or -1 if any site is unexpected. */
+static int uwl_copy_state(pid_t pid, unsigned long base, int unpatch)
+{
+    int need = 0;
+    for (int s = 0; s < UWL_NSITES; s++) {
+        int c = uwl_site_class(pid, base, s, unpatch);
+        if (c < 0) return -1;
+        need += c;
+    }
+    return need;
+}
+
+static const char *uwl_state_name(int need) { return need < 0 ? "unexpected" : need == 0 ? "patched" : "needs-patch"; }
+
+/* Chunked scan of one region. Uses 1 MB reads; a chunk that fails falls back to 4 KB page reads. */
+static void uwl_scan_region_fast(pid_t pid, const struct uwl_region *r)
+{
+    static uint8_t buf[UWL_CHUNK + 64];
+    for (unsigned long at = r->start; at < r->end; at += UWL_CHUNK) {
+        unsigned long len = r->end - at;
+        if (len > UWL_CHUNK + 32) len = UWL_CHUNK + 32;
+        if (len < 32) break;
+        uwl_scan_bytes += len;
+        if (uwl_read_mem(pid, at, buf, len) == 0) {
+            unsigned long lim = len - 32;
+            for (unsigned long o = 0; o <= lim; o++) {
+                if (buf[o] != UWL_SIG1[0]) continue;
+                if (memcmp(buf + o, UWL_SIG1, 32) == 0) {
+                    int before = uwl_nmatches;
+                    uwl_consider(pid, at + o);
+                    if (uwl_stop_on_match && uwl_nmatches > before) { uwl_early_stopped = 1; return; }
+                }
+            }
+            continue;
+        }
+        uwl_scan_errs++;
+        unsigned long pend = at + UWL_CHUNK < r->end ? at + UWL_CHUNK : r->end;
+        for (unsigned long p = at; p + 32 <= pend; p += 0x1000) {
+            unsigned long plen = pend - p < 0x1000 + 32 ? pend - p : 0x1000 + 32;
+            if (plen < 32) break;
+            if (uwl_read_mem(pid, p, buf, plen)) { uwl_scan_errs++; continue; }
+            for (unsigned long o = 0; o + 32 <= plen; o++) {
+                if (buf[o] != UWL_SIG1[0]) continue;
+                if (memcmp(buf + o, UWL_SIG1, 32) == 0) {
+                    int before = uwl_nmatches;
+                    uwl_consider(pid, p + o);
+                    if (uwl_stop_on_match && uwl_nmatches > before) { uwl_early_stopped = 1; return; }
+                }
+            }
+        }
+    }
+}
+
+static int uwl_region_readable(const struct uwl_region *r) { return (r->prot & 1) != 0; }
+
+/* Scan for NPXS40008 copies. mode 0: near last-known (+-32 MB), 1: arena, 2: everything readable. */
+static int uwl_scan_for_copies(pid_t pid, int mode)
+{
+    long t0 = uwl_mono_us();
+    uwl_walk_map(pid);
+    if (!uwl_map_ok) return 0;
+    uwl_nmatches = 0;
+    uwl_scan_bytes = 0;
+    uwl_scan_errs = 0;
+    uwl_quiet = 1;
+    uwl_stop_on_match = 0;
+    unsigned long span = 32ul * 1024 * 1024;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < uwl_nregions; i++) {
+            const struct uwl_region *r = &uwl_regions[i];
+            if (!uwl_region_readable(r) || r->end - r->start < 0x2000) continue;
+            int in_arena = r->start < UWL_ARENA_END && r->end > UWL_ARENA_START;
+            if (in_arena != (pass == 0)) continue;
+            struct uwl_region sub = *r;
+            if (mode == 0) {
+                if (!uwl_have_last) continue;
+                unsigned long lo = uwl_last_base > span ? uwl_last_base - span : 0, hi = uwl_last_base + span;
+                if (sub.start < lo) sub.start = lo & ~0xffful;
+                if (sub.end > hi) sub.end = hi;
+                if (sub.start >= sub.end) continue;
+            }
+            uwl_scan_region_fast(pid, &sub);
+        }
+        if (uwl_nmatches) break;
+    }
+    uwl_stat_scans++;
+    uwl_stat_scan_bytes += uwl_scan_bytes;
+    long dt = uwl_mono_us() - t0;
+    if (uwl_nmatches || dt > 200000)
+        say("label: scan(%s) found=%d in %ld.%03ld ms, %lu KB read, %d read errors",
+            mode == 0 ? "near-last" : mode == 1 ? "arena" : "full", uwl_nmatches, dt / 1000, dt % 1000,
+            uwl_scan_bytes / 1024, uwl_scan_errs);
+    return uwl_nmatches;
+}
+
+static int uwl_copy_find(unsigned long base)
+{
+    for (int i = 0; i < uwl_ncopies; i++)
+        if (uwl_copies[i].base == base) return i;
+    return -1;
+}
+
+static void uwl_copy_add(unsigned long base, long seen_ms)
+{
+    if (uwl_copy_find(base) >= 0 || uwl_ncopies >= UWL_MAX_COPIES) return;
+    uwl_copies[uwl_ncopies++] = (struct uwl_copy){ base, seen_ms, 0, 0 };
+    uwl_last_base = base;
+    uwl_have_last = 1;
+}
+
+static void uwl_copy_remove(int i)
+{
+    uwl_copies[i] = uwl_copies[--uwl_ncopies];
+}
+
+/* Make one resident copy patched. Logs timing from the first sighting. */
+static void uwl_service_copy(pid_t pid, struct uwl_copy *c, long now)
+{
+    int need = uwl_copy_state(pid, c->base, 0);
+    if (need == 0) {
+        if (!c->patched) {
+            say("label: NPXS40008 @0x%lx already patched (v3.7 bytes), %ld ms after signature seen", c->base, now - c->seen_ms);
+            c->patched = 1;
+        }
+        return;
+    }
+    if (need < 0) {
+        if (!c->bad_logged) {
+            int np, at;
+            say("label: NPXS40008 @0x%lx has unexpected bytes; not writing", c->base);
+            uwl_preflight(pid, c->base, &np, &at, 0, 1);
+            c->bad_logged = 1;
+        }
+        c->patched = 0;
+        return;
+    }
+    c->bad_logged = 0;
+    if (uwl_fail_skip(c->base)) return;
+    int was = c->patched;
+    long t0 = uwl_mono_us();
+    int rc = uwl_apply_one(pid, c->base, 0);
+    long dt = uwl_mono_us() - t0;
+    if (rc == 0) {
+        uwl_patches++;
+        c->patched = 1;
+        if (was) uwl_repatches++;
+        say("label: %s NPXS40008 @0x%lx via %s: %d site(s) needed change, write %ld.%03ld ms, %ld ms after signature seen",
+            was ? "RE-PATCHED" : "PATCHED", c->base, uwl_last_method, need, dt / 1000, dt % 1000,
+            uwl_mono_ms() - c->seen_ms);
+    } else {
+        c->patched = 0;
+    }
+}
+
+static void uwl_update_ok(void)
+{
+    int ok = uwl_ncopies > 0;
+    for (int i = 0; i < uwl_ncopies; i++)
+        if (!uwl_copies[i].patched) ok = 0;
+    uwl_label_ok = ok;
+}
+
+static void uwl_watch_step(void)
+{
+    long now = uwl_mono_ms();
+    if (uwl_stat_last_poll_ms && now - uwl_stat_last_poll_ms > uwl_stat_max_gap_ms)
+        uwl_stat_max_gap_ms = now - uwl_stat_last_poll_ms;
+    uwl_stat_last_poll_ms = now;
+    uwl_stat_polls++;
+
+    if (uwl_shell_pid < 0 || now - uwl_last_pid_check_ms >= UWL_PID_CHECK_MS) {
+        uwl_last_pid_check_ms = now;
+        pid_t pid = uwl_find_shellui();
+        if (pid < 0) {
+            if (!uwl_missing_logged) { say("label: SceShellUI not found; waiting"); uwl_missing_logged = 1; }
+            uwl_ncopies = 0;
+            uwl_label_ok = 0;
+            return;
+        }
+        uwl_missing_logged = 0;
+        if (pid != uwl_shell_pid) {
+            if (uwl_shell_pid >= 0) say("label: SceShellUI pid changed %d -> %d", uwl_shell_pid, pid);
+            else say("label: SceShellUI pid=%d", pid);
+            uwl_shell_pid = pid;
+            uwl_ncopies = 0;
+        }
+    }
+    pid_t pid = uwl_shell_pid;
+
+    /* 1. Held copies: decide by the bytes only. */
+    for (int i = 0; i < uwl_ncopies;) {
+        struct uwl_copy *c = &uwl_copies[i];
+        if (!uwl_probe_payload(pid, c->base)) {
+            uint8_t hdr[8] = { 0 };
+            int rc = uwl_read_mem(pid, c->base, hdr, sizeof(hdr));
+            say("label: NPXS40008 @0x%lx signature gone (header read rc=%d bytes=%02x%02x%02x%02x%02x%02x%02x%02x); searching again",
+                c->base, rc, hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]);
+            uwl_copy_remove(i);
+            continue;
+        }
+        uwl_service_copy(pid, c, now);
+        i++;
+    }
+
+    /* 2. Last-known base, checked directly even when not held (cheap: two reads). */
+    if (uwl_ncopies == 0 && uwl_have_last && uwl_probe_payload(pid, uwl_last_base)) {
+        long seen = uwl_mono_ms();
+        int need = uwl_copy_state(pid, uwl_last_base, 0);
+        say("label: NPXS40008 signature seen @0x%lx (last-known), state=%s", uwl_last_base, uwl_state_name(need));
+        uwl_copy_add(uwl_last_base, seen);
+        if (uwl_ncopies) uwl_service_copy(pid, &uwl_copies[0], uwl_mono_ms());
+    }
+
+    /* 3. Search when nothing is held. */
+    if (uwl_ncopies == 0) {
+        int found = 0;
+        if (uwl_have_last) found = uwl_scan_for_copies(pid, 0);
+        if (!found && now - uwl_last_full_scan_ms >= UWL_FULL_EVERY_MS) {
+            uwl_last_full_scan_ms = now;
+            uwl_stat_full++;
+            found = uwl_scan_for_copies(pid, 2);
+        }
+        if (found) {
+            long seen = uwl_mono_ms();
+            for (int m = 0; m < uwl_nmatches; m++) {
+                int need = uwl_copy_state(pid, uwl_matches[m], 0);
+                say("label: NPXS40008 signature seen @0x%lx (scan), state=%s", uwl_matches[m], uwl_state_name(need));
+                uwl_copy_add(uwl_matches[m], seen);
+            }
+            for (int i = 0; i < uwl_ncopies; i++) uwl_service_copy(pid, &uwl_copies[i], uwl_mono_ms());
+        } else if (!uwl_gone_logged && uwl_have_last) {
+            uwl_gone_logged = 1;
+        }
+    }
+    uwl_update_ok();
+
+    if (now - uwl_stat_summary_ms >= UWL_SUMMARY_MS) {
+        if (uwl_stat_summary_ms)
+            say("label: watcher stats: polls=%ld scans=%ld full=%ld copies=%d ok=%d max_poll_gap=%ld ms max_loop=%ld.%03ld ms scan_read=%lu KB",
+                uwl_stat_polls, uwl_stat_scans, uwl_stat_full, uwl_ncopies, uwl_label_ok, uwl_stat_max_gap_ms,
+                uwl_stat_max_loop_us / 1000, uwl_stat_max_loop_us % 1000, uwl_stat_scan_bytes / 1024);
+        uwl_stat_summary_ms = now;
+        uwl_stat_max_gap_ms = 0;
+        uwl_stat_max_loop_us = 0;
+    }
+}
+
+static void *uwl_watch_thread(void *arg)
+{
+    (void)arg;
+    say("label: watcher thread started (poll %d ms held / %d ms searching, byte-based residency)",
+        UWL_POLL_US / 1000, UWL_SEARCH_US / 1000);
+    for (;;) {
+        long t0 = uwl_mono_us();
+        uwl_watch_step();
+        long dt = uwl_mono_us() - t0;
+        if (dt > uwl_stat_max_loop_us) uwl_stat_max_loop_us = dt;
+        uwl_sleep_us(uwl_ncopies ? UWL_POLL_US : UWL_SEARCH_US);
+    }
+    return NULL;
+}
+
+/* Starts the dedicated watcher thread and waits briefly for its first pass (for the startup status). */
+static void __attribute__((unused)) uw_label_start(void)
+{
+    pthread_attr_t attr;
+    pthread_t th;
+    if (uwl_thread_started) return;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, uwl_watch_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc) { say("label: can't start watcher thread: %d", rc); return; }
+    uwl_thread_started = 1;
+    for (int i = 0; i < 300 && !uwl_label_ok; i++) uwl_sleep_us(10000);
+}
+
 /* One-shot unpatch for uw-unpatcher: restores every resident NPXS40008 copy to original bytes. */
 static int __attribute__((unused)) uw_label_unpatch_all(void)
 {
@@ -665,19 +1029,10 @@ static int __attribute__((unused)) uw_label_unpatch_all(void)
     if (!uwl_map_ok) { say("label unpatch: SceShellUI vm_map unreadable"); return 0; }
     uwl_nmatches = 0;
     uwl_quiet = 0;
-    uwl_scan_full = 0;
     uwl_stop_on_match = 0;
     for (int i = 0; i < uwl_nregions; i++) {
-        if ((uwl_regions[i].prot & 3) != 3 || !uwl_is_big(&uwl_regions[i])) continue;
-        uwl_scan_region(pid, &uwl_regions[i]);
-    }
-    if (uwl_nmatches == 0) {
-        uwl_scan_full = 1;
-        for (int i = 0; i < uwl_nregions; i++) {
-            if ((uwl_regions[i].prot & 3) != 3 || !uwl_is_big(&uwl_regions[i])) continue;
-            uwl_scan_region(pid, &uwl_regions[i]);
-        }
-        uwl_scan_full = 0;
+        if (!(uwl_regions[i].prot & 1) || uwl_regions[i].end - uwl_regions[i].start < 0x2000) continue;
+        uwl_scan_region_fast(pid, &uwl_regions[i]);
     }
     int restored = 0, already = 0, failed = 0;
     for (int m = 0; m < uwl_nmatches; m++) {

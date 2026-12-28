@@ -73,6 +73,9 @@ struct uw_backend {
      * that turns 1440p into 3440x1440@59.94 (mode 81) is in place. Then mode 81 is the mode the
      * console is meant to be in, and SET saves it to restore to. */
     int (*menu_ultrawide)(void);
+    /* Optional (v3.6): called periodically on the server thread while idle (every tick_ms ms). */
+    void (*tick)(void);
+    int tick_ms;
 };
 
 enum { UW_JOB_INIT, UW_JOB_CHANGE };
@@ -538,6 +541,19 @@ static int uw_server(const struct uw_backend *ops)
     }
     uw_log("listening on 127.0.0.1:%d", UW_PORT);
     while (!uw.quit) {
+        if (ops->tick && ops->tick_ms > 0) {
+            struct pollfd pfd = { .fd = listener, .events = POLLIN };
+            int pr = poll(&pfd, 1, ops->tick_ms);
+            if (pr == 0) { ops->tick(); continue; }
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                uw_log("poll failed: errno=%d, listening again", errno);
+                close(listener);
+                while ((listener = uw_listen()) < 0) uw_sleep(1000);
+                continue;
+            }
+            if (!(pfd.revents & POLLIN)) { ops->tick(); continue; }
+        }
         const int client = accept(listener, NULL, NULL);
         if (client >= 0) {
             uw_serve(client);
@@ -547,6 +563,7 @@ static int uw_server(const struct uw_backend *ops)
             close(listener);
             while ((listener = uw_listen()) < 0) uw_sleep(1000);
         }
+        if (ops->tick && ops->tick_ms > 0) ops->tick();
     }
     close(listener);
     return 0;

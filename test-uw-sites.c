@@ -40,7 +40,7 @@ static void set_av(unsigned long at, uint32_t value) { memcpy(av_mem + at, &valu
 /* What must hold at every moment: a hook that jumps has its whole cave. */
 static void look_safe(void)
 {
-    if (!memcmp(real(HOOK_AT, 7), HOOK_PATCHED, 5) && memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN)) unsafe++;
+    if (!memcmp(real(HOOK_AT, HOOK_LEN), HOOK_PATCHED, 5) && memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN)) unsafe++;
 }
 uint32_t kernel_get_fw_version(void) { return firmware; }
 intptr_t kernel_get_proc(pid_t pid) { return pid == PID ? 0x10000 : 0; }
@@ -118,7 +118,7 @@ static void fresh(void)
     put(0x43fcb0, REAL_2, sizeof(REAL_2));
     put(0x433c48, REAL_3, sizeof(REAL_3));
     put(0x49b374, REAL_CAVE, sizeof(REAL_CAVE));
-    put(0x42c40d, REAL_HOOK, sizeof(REAL_HOOK));
+    put(HOOK_VA, REAL_HOOK, sizeof(REAL_HOOK));
     memset(av_mem, 0, sizeof(av_mem));
     set_av(AVMGR_V_MODE, 4);
     set_av(AVMGR_1440P_CONFIRMED, 1);
@@ -147,8 +147,8 @@ static void refusals(void (*state)(void))
 {
     static const struct { unsigned long from, to; } around[] = {
         { 0x43dff8, 0x43e003 }, { 0x43e005, 0x43e011 }, { 0x43fcb0, 0x43fcc8 }, { 0x43fcc9, 0x43fcd5 },
-        { 0x433c48, 0x433c5c }, { 0x433c5d, 0x433c6d }, { 0x49b374, 0x49b384 }, { 0x49b3be, 0x49b3d0 },
-        { 0x42c40d, 0x42c41d }, { 0x42c424, 0x42c434 },
+        { 0x433c48, 0x433c5c }, { 0x433c5d, 0x433c6d }, { 0x49b374, 0x49b384 }, { 0x49b3b6, 0x49b3d0 },
+        { 0x42cab1, 0x42cac1 }, { 0x42cacb, 0x42cae2 },
     };
     int refused = 0, tried = 0;
     for (size_t i = 0; i < sizeof(around) / sizeof(around[0]); i++)
@@ -158,7 +158,7 @@ static void refusals(void (*state)(void))
             tried++;
             refused += !run() && untouched();
         }
-    CHECK(tried == 161 && refused == tried);
+    CHECK(tried == 176 && refused == tried);
     /* A changed byte inside a site is neither original nor patched. */
     static const struct { unsigned long at; int len; } sites[] = { { 0x43e003, 2 }, { 0x43fcc8, 1 }, { 0x433c5c, 1 }, { CAVE_AT, CAVE_LEN }, { HOOK_AT, HOOK_LEN } };
     refused = tried = 0;
@@ -169,7 +169,7 @@ static void refusals(void (*state)(void))
             tried++;
             refused += !run() && untouched();
         }
-    CHECK(tried == 69 && refused == tried);
+    CHECK(tried == 64 && refused == tried);
     fresh(); state(); firmware = 0x12000000; CHECK(!run() && untouched());
     fresh(); state(); process_there = 0; CHECK(!run() && untouched());
     fresh(); state(); av_there = 0; CHECK(!run() && untouched());
@@ -210,7 +210,7 @@ static void other_firmware(void (*state)(void))
             tested_goes_on += run();        /* on the tested firmware they are only noted */
         }
     }
-    CHECK(tried == 485 && refused == tried && tested_goes_on == ANCHORS);
+    CHECK(tried == 498 && refused == tried && tested_goes_on == ANCHORS);
 }
 
 int main(void)
@@ -223,18 +223,18 @@ int main(void)
 #ifdef UNPATCH
     expect_original();
     fresh(); all_five();
-    CHECK(run() && WROTE(0x42c41d, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
+    CHECK(run() && WROTE(0x42cac1, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
     CHECK(run() && untouched());                                        /* again: nothing to do */
     fresh(); core();                                                    /* left by v3.2 or by the skip */
     CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c) && as_wanted());
     fresh(); core(); put(CAVE_AT, CAVE_PATCHED, CAVE_LEN);              /* a cave without its hook */
     CHECK(run() && WROTE(0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted());
-    fresh(); all_five(); set_av(AVMGR_V_MODE, 6);                       /* undoing is never refused */
-    CHECK(run() && WROTE(0x42c41d, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
+    fresh(); all_five(); set_av(AVMGR_V_MODE, V_MODE_1080I);                       /* undoing is never refused */
+    CHECK(run() && WROTE(0x42cac1, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
     for (int quiet = 0; quiet < 2; quiet++) {                           /* the hook stays: so does the cave */
         fresh(); all_five(); bad_write_at = HOOK_AT; bad_write_says_ok = quiet;
         CHECK(!run() && !memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN));
-        CHECK(WROTE(0x42c41d) && *real(0x43e003, 1) == 0xeb);
+        CHECK(WROTE(0x42cac1) && *real(0x43e003, 1) == 0xeb);
     }
     refusals(all_five);
     refusals(nothing);
@@ -248,29 +248,29 @@ int main(void)
 
     expect_patched();
     fresh();
-    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c, 0x49b384, 0x42c41d) && as_wanted() && !unsafe && !menu_skipped);
+    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c, 0x49b384, 0x42cac1) && as_wanted() && !unsafe && !menu_skipped);
     CHECK(backend_patch_check() == 1 && menu_hook_in_place());
     CHECK(run() && untouched());
     fresh(); core();                                                    /* v3.2 is in place */
-    CHECK(run() && WROTE(0x49b384, 0x42c41d) && as_wanted());
+    CHECK(run() && WROTE(0x49b384, 0x42cac1) && as_wanted());
     for (uint32_t mode = 0; mode < 20; mode++) {                        /* only 1440p is held back */
         fresh(); set_av(AVMGR_V_MODE, mode);
-        CHECK(run() && (mode == 6 ? write_count == 3 && menu_skipped : write_count == 5 && as_wanted() && !menu_skipped));
+        CHECK(run() && (mode == V_MODE_1080I ? write_count == 3 && menu_skipped : write_count == 5 && as_wanted() && !menu_skipped));
     }
 
     /* 1440p is selected: sites 1 to 3 and the service go on, the hook waits for the next load. */
-    fresh(); set_av(AVMGR_V_MODE, 6);
+    fresh(); set_av(AVMGR_V_MODE, V_MODE_1080I);
     CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c) && menu_skipped && strstr(told, "hook skipped"));
     CHECK(!memcmp(real(CAVE_VA, CAVE_WIN), REAL_CAVE, CAVE_WIN) && !memcmp(real(HOOK_VA, HOOK_WIN), REAL_HOOK, HOOK_WIN));
     CHECK(backend_patch_check() == 1 && !menu_hook_in_place());
     CHECK(run() && untouched() && menu_skipped);
     set_av(AVMGR_V_MODE, 4);
-    CHECK(run() && WROTE(0x49b384, 0x42c41d) && as_wanted() && !menu_skipped);
-    set_av(AVMGR_V_MODE, 6);                                            /* already hooked: nothing to skip */
+    CHECK(run() && WROTE(0x49b384, 0x42cac1) && as_wanted() && !menu_skipped);
+    set_av(AVMGR_V_MODE, V_MODE_1080I);                                            /* already hooked: nothing to skip */
     CHECK(run() && untouched() && !menu_skipped && menu_hook_in_place());
-    fresh(); v_mode_after_cave = 6;                                     /* selected between the two writes */
+    fresh(); v_mode_after_cave = V_MODE_1080I;                                     /* selected between the two writes */
     CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c, 0x49b384) && menu_skipped && !unsafe);
-    fresh(); core(); put(HOOK_AT, HOOK_PATCHED, HOOK_LEN); set_av(AVMGR_V_MODE, 6);     /* a hook without its cave */
+    fresh(); core(); put(HOOK_AT, HOOK_PATCHED, HOOK_LEN); set_av(AVMGR_V_MODE, V_MODE_1080I);     /* a hook without its cave */
     CHECK(run() && WROTE(0x49b384) && as_wanted());
 
     /* Writes that fail, or say they went through and did not. */
@@ -301,11 +301,11 @@ int main(void)
     backend_status_extra(line, sizeof(line));
     CHECK(strstr(line, " s4=cave s5=jmp vm=4294967295 ") && strlen(line) + 90 < 383);
     CHECK((logfile = tmpfile()) != NULL);
-    set_av(AVMGR_V_MODE, 6); set_av(AVMGR_1440P_CONFIRMED, 3); set_av(AVMGR_V_COLOR_DEPTH, 1); set_av(AVMGR_V_HDR, 0);
+    set_av(AVMGR_V_MODE, V_MODE_1080I); set_av(AVMGR_1440P_CONFIRMED, 3); set_av(AVMGR_V_COLOR_DEPTH, 1); set_av(AVMGR_V_HDR, 0);
     backend_diag("test");
     { static char log[8192]; rewind(logfile); log[fread(log, 1, sizeof(log) - 1, logfile)] = 0;
-      CHECK(strstr(log, "0x49b384 : cave") && strstr(log, "0x42c41d : jmp"));
-      CHECK(strstr(log, "v_mode=6 (+0x2c30) 1440p_confirmed=3 (+0x2cb0) color_depth=1 (+0x2c38) hdr=0 (+0x2c44)")); }
+      CHECK(strstr(log, "0x49b384 : cave") && strstr(log, "0x42cac1 : jmp"));
+      CHECK(strstr(log, "v_mode=1 (+0x2c30) 1440p_confirmed=3 (+0x2cb0) color_depth=1 (+0x2c38) hdr=0 (+0x2c44)")); }
     fclose(logfile); logfile = NULL;
     printf("test-uw-sites (patcher): %d checks, %d failed\n", checks, failed);
 #endif

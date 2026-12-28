@@ -76,7 +76,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.5"
+#define VERSION     "v3.6"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -160,37 +160,44 @@ static const uint8_t SITE3_CTX[SITE3_LEN] = {   /* 0x433c48..0x433c6c, site byte
     0xf8, 0x48, 0x89, 0x0a, 0xc3
 };
 
-/* v3.3: Settings > 1440p sends 3440x1440@59.94 (mode 81) when the monitor offers it.
+/* v3.6: Settings > 1080i (labeled "3440x1440" by uw_label.h) sends 3440x1440@59.94 (mode 81)
+ * when the monitor offers it, leaving 1440p (v_mode=6) completely untouched (native 2560x1440).
  *
- * Site 5, the hook: 0x42c41d, lea rcx, [0x4d43f8] (the 2560x1440 row), becomes jmp 0x49b384.
- * Site 4, the cave: 58 of the 60 int3 between two functions.
+ * Site 5, the hook: 0x42cac1 (inside the v_mode==1 jump-table arm at 0x42cab4),
+ *   movabs r8, 0xa00000003 (10 bytes) -> jmp 0x49b384; nop5.
+ * Site 4, the cave: 50 of the 60 int3 bytes at 0x49b384..0x49b3bf.
  *
- *   49b384  test byte [r15+0x392], 4     r15 = the monitor copy in use (AvManager+0x3b20)
- *   49b38c  jne  49b39a
- *   49b38e  lea  rcx, [0x4d43f8]         no 21:9: the original instruction,
- *   49b395  jmp  42c44d                  and where the original code went next
- *   49b39a  and  rax, [r13+0xc]          21:9: mode 81, res 0x11, ref 3
- *   49b39e  mov  rcx, 0x20000005100
- *   49b3a8  or   rcx, rax
- *   49b3ab  mov  rax, 0x1100000003
- *   49b3b5  and  dword [r8], 0
- *   49b3b9  jmp  42c521                  the original code stores rcx and rax and returns */
+ *   49b384  test byte [rsi+0x392], 4     rsi = monitor copy in use (AvManager+0x3b20)
+ *   49b38b  jne  49b3a0
+ *   49b38d  movabs r8, 0xa00000003       no 21:9: original 1080i (res=0xa, ref=3)
+ *   49b397  or   r10, 0x400              original mode 4
+ *   49b39e  jmp  49b3b1
+ *   49b3a0  movabs r8, 0x1100000003      21:9: res=0x11, ref=3
+ *   49b3aa  or   r10, 0x5100             mode 81 (0x51)
+ *   49b3b1  jmp  42cad2                  original store and continue */
 #define CAVE_VA     0x49b374ul
 #define CAVE_WIN    0x5cul                  /* 0x49b374..0x49b3cf */
 #define CAVE_AT     0x49b384ul
-#define CAVE_LEN    58
-#define HOOK_VA     0x42c40dul
-#define HOOK_WIN    0x27ul                  /* 0x42c40d..0x42c433 */
-#define HOOK_AT     0x42c41dul
-#define HOOK_LEN    7
+#define CAVE_LEN    50
+#define HOOK_VA     0x42cab1ul
+#define HOOK_WIN    0x31ul                  /* 0x42cab1..0x42cae1 */
+#define HOOK_AT     0x42cac1ul
+#define HOOK_LEN    10
+
+/* Legacy v3.3-v3.5 hook at 0x42c41d (1440p): restored automatically if found still in RAM. */
+#define LEGACY_HOOK_AT  0x42c41dul
+#define LEGACY_HOOK_LEN 7
+#define LEGACY_CAVE_LEN 58
+static const uint8_t LEGACY_HOOK_ORIG[LEGACY_HOOK_LEN]    = { 0x48, 0x8d, 0x0d, 0xd4, 0x7f, 0x0a, 0x00 };
+static const uint8_t LEGACY_HOOK_PATCHED[LEGACY_HOOK_LEN] = { 0xe9, 0x62, 0xef, 0x06, 0x00, 0x66, 0x90 };
 
 static const uint8_t CAVE_PATCHED[CAVE_LEN] = {
-    0x41, 0xf6, 0x87, 0x92, 0x03, 0x00, 0x00, 0x04, 0x75, 0x0c, 0x48, 0x8d, 0x0d, 0x63, 0x90, 0x03,
-    0x00, 0xe9, 0xb3, 0x10, 0xf9, 0xff, 0x49, 0x23, 0x45, 0x0c, 0x48, 0xb9, 0x00, 0x51, 0x00, 0x00,
-    0x00, 0x02, 0x00, 0x00, 0x48, 0x09, 0xc1, 0x48, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00,
-    0x00, 0x41, 0x83, 0x20, 0x00, 0xe9, 0x63, 0x11, 0xf9, 0xff,
+    0xf6, 0x86, 0x92, 0x03, 0x00, 0x00, 0x04, 0x75, 0x13, 0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a,
+    0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x04, 0x00, 0x00, 0xeb, 0x11, 0x49, 0xb8, 0x03, 0x00,
+    0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x51, 0x00, 0x00, 0xe9, 0x1c, 0x17,
+    0xf9, 0xff,
 };
-static const uint8_t CAVE_CTX[CAVE_WIN] = {     /* site at +0x10, then the last cc cc and the next function */
+static const uint8_t CAVE_CTX[CAVE_WIN] = {     /* site at +0x10, then 10 cc and the next function */
     0x74, 0xf9, 0x48, 0xff, 0xc0, 0x48, 0xff, 0xca, 0x74, 0xbd, 0x39, 0xf8, 0x75, 0xef, 0xeb, 0xbc,
     0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
     0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
@@ -198,19 +205,21 @@ static const uint8_t CAVE_CTX[CAVE_WIN] = {     /* site at +0x10, then the last 
     0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
     0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xf0, 0x48, 0x01, 0xd0, 0x72, 0x1c, 0x48, 0x39, 0xc5, 0x73,
 };
-static const uint8_t HOOK_PATCHED[HOOK_LEN] = { 0xe9, 0x62, 0xef, 0x06, 0x00, 0x66, 0x90 };
+static const uint8_t HOOK_PATCHED[HOOK_LEN] = { 0xe9, 0xbe, 0xe8, 0x06, 0x00, 0x0f, 0x1f, 0x44, 0x00, 0x00 };
 static const uint8_t HOOK_CTX[HOOK_WIN] = {     /* site at +0x10 */
-    0x00, 0xba, 0x61, 0x00, 0x00, 0x00, 0xc4, 0xe2, 0x73, 0xf7, 0xca, 0xf6, 0xc1, 0x01, 0x75, 0x74,
-    0x48, 0x8d, 0x0d, 0xd4, 0x7f, 0x0a, 0x00,
-    0xeb, 0x27, 0xf6, 0xc2, 0x01, 0x74, 0x1b, 0x41, 0xf6, 0x47, 0x1d, 0x80, 0x0f, 0x85, 0xa0, 0x00,
+    0x00, 0xeb, 0x1e, 0x49, 0xb8, 0xff, 0x00, 0xff, 0xff, 0xff, 0x02, 0xff, 0xff, 0x4d, 0x21, 0xc2,
+    0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x04, 0x00,
+    0x00, 0x4c, 0x89, 0x52, 0x0c, 0x4c, 0x8b, 0x75, 0xb8, 0x4c, 0x89, 0x41, 0x10, 0x45, 0x85, 0xdb,
+    0x0f,
 };
 
 /* The settings SceSysAvControl works with (AvManager+0x29b0, its field +0x280 and so on). The
  * table before them at +0x29b0..+0x2c2f holds the registry defaults, not the current values. */
-#define AVMGR_V_MODE          0x2c30ul  /* 0 1080p, 2 720p, 4 2160p, 6 1440p, 19 automatic */
+#define AVMGR_V_MODE          0x2c30ul  /* 0 1080p, 1 1080i, 2 720p, 4 2160p, 6 1440p, 19 automatic */
 #define AVMGR_V_COLOR_DEPTH   0x2c38ul
 #define AVMGR_V_HDR           0x2c44ul
-#define AVMGR_1440P_CONFIRMED 0x2cb0ul  /* 1440p is only sent when this is not 0, 5 or 6 */
+#define AVMGR_1440P_CONFIRMED 0x2cb0ul
+#define V_MODE_1080I          1
 #define V_MODE_1440P          6
 
 extern unsigned long KERNEL_OFFSET_VMSPACE_P_ROOT;
@@ -222,8 +231,8 @@ extern unsigned long KERNEL_OFFSET_VMSPACE_P_ROOT;
  * 0x42c521, and v_mode decides whether the hook may be written. None of them overlaps a site. */
 #define ANCHOR_MAX 0x100
 static const struct { unsigned long va; unsigned len; uint64_t hash; const char *what; } anchors[] = {
-    { 0x42c360ul, 0xad, 0x71120beef92b0a75ull, "1440p function, before the hook" },
-    { 0x42c434ul, 0xfa, 0x24d46ad52fea6a00ull, "1440p function, after the hook" },
+    { 0x42c9b0ul, 0x100, 0x48bbec114f1df904ull, "1080i switch, before the hook" },
+    { 0x42cae2ul, 0xb4, 0x592b0d2d06533db8ull, "1080i switch, after the hook" },
     { 0x4007f0ul, 0x07, 0x72893b50461d84d5ull, "AvManager address" },
     { 0x400e9aul, 0x07, 0x8dba0fce42210eceull, "monitor as reported +0x3720" },
     { 0x40bfa1ul, 0x0d, 0xb7dd15b1b72c1008ull, "1440p confirmed +0x2cb0, monitor in use +0x3b20" },
@@ -268,6 +277,8 @@ static void notify(const char *text)
     snprintf(request.message, sizeof(request.message), "%s", text);
     sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
 }
+
+#include "uw_label.h"
 
 static void sync_file(FILE *f)
 {
@@ -565,6 +576,22 @@ static int apply_patch(void)
     else        say(TARGET " not found");
 
     if (pid_ok) {
+        walk_map(target_pid, &mi);
+        map_ok = mi.found;
+        /* If an older v3.3-v3.5 1440p hook is still in RAM at 0x42c41d, restore it and clear the
+         * old 58-byte cave before preflight so upgrading from v3.5 works without a reboot. */
+        uint8_t leg[LEGACY_HOOK_LEN];
+        if (map_ok && mi.start == TEXT_MAP_START && mi.end == TEXT_MAP_END &&
+            !read_mem(target_pid, LEGACY_HOOK_AT, leg, sizeof(leg)) &&
+            !memcmp(leg, LEGACY_HOOK_PATCHED, sizeof(leg))) {
+            say("legacy v3.3-v3.5 1440p hook found at 0x%lx: restoring original bytes", LEGACY_HOOK_AT);
+            if (!write_bytes(LEGACY_HOOK_AT, LEGACY_HOOK_ORIG, sizeof(LEGACY_HOOK_ORIG), &mi)) {
+                usleep(200000);
+                uint8_t cc[LEGACY_CAVE_LEN];
+                memset(cc, 0xcc, sizeof(cc));
+                (void)write_bytes(CAVE_AT, cc, sizeof(cc), &mi);
+            }
+        }
         for (int k = 0; k < SITES; k++)
             sites[k].have = !read_mem(target_pid, sites[k].win_va, sites[k].pre, sites[k].win_len);
         if (sites[0].have) write_file(OUT "/pre-text.bin", sites[0].pre, TEXT_LEN);
@@ -580,7 +607,7 @@ static int apply_patch(void)
     int all_ctx = ctx_ok[0];
     for (int k = 1; k < SITES; k++) all_ctx &= ctx_ok[k] = window_ctx_ok(&sites[k]);
 
-    if (pid_ok) { walk_map(target_pid, &mi); map_ok = mi.found; }
+    /* map already walked above */
     int map_match = map_ok && mi.start == TEXT_MAP_START && mi.end == TEXT_MAP_END;
     int sites_in_map = map_match;
     for (int k = 0; k < SITES; k++)
@@ -663,16 +690,16 @@ static int apply_patch(void)
                 }
                 usleep(200000);
             }
-            if (k == HOOK && st->is_patched && v_mode == V_MODE_1440P)
-                say("  warning: 1440p is selected in Settings (v_mode=6) while the hook is removed");
+            if (k == HOOK && st->is_patched && v_mode == V_MODE_1080I)
+                say("  warning: 1080i/3440x1440 is selected in Settings (v_mode=1) while the hook is removed");
 #else
-            /* The 7-byte hook write is not atomic and 0x42c41d runs when 1440p is selected. */
+            /* The 10-byte hook write is not atomic and 0x42cac1 runs when 1080i (v_mode=1) is selected. */
             if (k >= CAVE && sites[HOOK].is_orig) {
                 const int now = read_v_mode();
-                if (now == V_MODE_1440P || now < 0) {
+                if (now == V_MODE_1080I || now < 0) {
                     menu_skipped = 1;
-                    say("  1440p menu hook SKIPPED at 0x%lx: v_mode=%d%s", st->addr, now,
-                        now < 0 ? " can't be read" : " is active. Switch PS5 Settings to 2160p or 1080p and load uw-patcher again");
+                    say("  1080i menu hook SKIPPED at 0x%lx: v_mode=%d%s", st->addr, now,
+                        now < 0 ? " can't be read" : " is active. Switch PS5 Settings to 2160p, 1440p or 1080p and load uw-patcher again");
                     break;
                 }
             }
@@ -787,7 +814,7 @@ static int apply_patch(void)
                  "Please report it with " OUT "/summary.txt: " REPORT_URL, fw >> 24, fw >> 16 & 0xff);
         notify(msg);
     } else if (menu_skipped) {
-        notify(TOOL ": 1440p menu hook skipped. Set 2160p or 1080p in Settings and load " TOOL " again");
+        notify(TOOL ": 1080i menu hook skipped. Set 2160p/1440p/1080p in Settings and load " TOOL " again");
     } else if (!overall_pass || wrote_any) {
         char msg[256];
         snprintf(msg, sizeof(msg), TOOL ": %s (wrote=%s)", verdict, wrote_any ? "yes" : "no");
@@ -816,7 +843,13 @@ int main(void)
         say("uw-patcher asked to quit: %d %s", result, uw_hdmi_last()->line);
         for (int i = 0; i < 30 && uw_hdmi_ping() != UW_HDMI_E_UNREACHABLE; i++) usleep(100000);
     }
+    uw_label_stop_legacy();
     result = apply_patch();
+    if (fw == TESTED_FW) {
+        if (!uw_label_unpatch_all()) result = 0;
+    } else {
+        say("label unpatch: skipped on firmware 0x%08x (tested on 0x%08x only)", fw, TESTED_FW);
+    }
     fclose(logfile);
     return result ? 0 : 2;
 }
@@ -1044,7 +1077,7 @@ static void backend_diag(const char *when)
                            diag_site3 == 0x00 ? " (00 original)" : " (unexpected)");
     else say("  site 0x433c5c : can't be read");
     say("  site 0x49b384 : %s", diag_cave_state());
-    say("  site 0x42c41d : %s", diag_hook_state());
+    say("  site 0x42cac1 : %s", diag_hook_state());
     if (!diag_av_ok) {
         say("  AvManager     : can't be read");
         return;
@@ -1068,25 +1101,31 @@ static void backend_diag(const char *when)
 
 /* Compact copy of the same state, appended to the STATUS reply. Kept short: the client's
  * reply line holds 383 characters. */
-/* v3.4: Settings is on 1440p and the menu hook is in place, so mode 81 is the console's own choice. */
+/* v3.6: Settings is on 1080i (labeled 3440x1440) and the menu hook is in place, so mode 81 is the console's own choice. */
 static int backend_menu_ultrawide(void)
 {
-    return menu_hook_in_place() && read_v_mode() == V_MODE_1440P;
+    return menu_hook_in_place() && read_v_mode() == V_MODE_1080I;
+}
+
+static void backend_tick(void)
+{
+    if (fw == TESTED_FW) uw_label_tick(0);
 }
 
 static void backend_status_extra(char *out, size_t size)
 {
     diag_read();
     if (!diag_av_ok) {
-        snprintf(out, size, " site=%02x%02x s2=%02x s3=%02x s4=%s s5=%s av=unreadable",
+        snprintf(out, size, " site=%02x%02x s2=%02x s3=%02x s4=%s s5=%s av=unreadable lbl=%s",
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
-                 diag_cave_state(), diag_hook_state());
+                 diag_cave_state(), diag_hook_state(),
+                 fw == TESTED_FW ? (uwl_nheld ? "ok" : "watch") : "off");
         return;
     }
     snprintf(out, size,
              " site=%02x%02x s2=%02x s3=%02x s4=%s s5=%s vm=%u c1440=%u f=%02x%02x%02x%02x%02x fake=%x off=%02x%02x/%02x/%02x use=%02x%02x/%02x/%02x"
-             " hdmi=%x/%x/%x mode=%d own=%x enc=%02x/%02x/%02x/%02x",
+             " hdmi=%x/%x/%x mode=%d own=%x enc=%02x/%02x/%02x/%02x lbl=%s",
              diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
              diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
              diag_cave_state(), diag_hook_state(),
@@ -1100,7 +1139,8 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x14), rd32(diag_av + AVMGR_CUR_HDMI + 0x10),
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
-             rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354));
+             rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
+             fw == TESTED_FW ? (uwl_nheld ? "ok" : "watch") : "off");
 }
 
 static void open_log(void)
@@ -1118,6 +1158,7 @@ int main(void)
         .change = backend_change, .active = backend_active, .log = backend_log,
         .diag = backend_diag, .status_extra = backend_status_extra,
         .menu_ultrawide = backend_menu_ultrawide,
+        .tick = backend_tick, .tick_ms = 250,
     };
     int result, patched;
     char text[256];
@@ -1128,17 +1169,28 @@ int main(void)
     fw = kernel_get_fw_version();
     say("---- " TOOL " " VERSION " starting, pid=%d firmware=0x%08x", getpid(), fw);
 
-    /* One at a time. A busy one may take longer than a PING waits: it is there all the same. */
+    /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
+    uw_label_stop_legacy();
+
+    /* One at a time. If an older pre-v3.6 daemon is running (STATUS lacks lbl=), ask it to quit
+     * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
-        /* Loading it again also puts in the menu hook that the first one had to leave out. */
-        patched = (backend_patch_check() == 1 && menu_hook_in_place()) || apply_patch();
-        say("already running (%s), patch=%d: nothing else to do", result ? "busy" : uw_hdmi_last()->line, patched);
-        say("  1440p menu    : %s", menu_hook_in_place() ? "sends 3440x1440" : "NOT patched");
-        notify(!patched ? TOOL ": already running, but the patch is not in place" :
-               menu_hook_in_place() ? TOOL ": already running, 1440p menu hook on" : TOOL ": already running, 1440p menu hook off");
-        printf(TOOL " " VERSION ": already running, patch=%d\n", patched);
-        return 0;
+        int is_v36 = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
+                      strstr(uw_hdmi_last()->line, "lbl=") != NULL);
+        if (!is_v36) {
+            say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
+            (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);
+            for (int i = 0; i < 50 && uw_hdmi_ping() != UW_HDMI_E_UNREACHABLE; i++) usleep(100000);
+        } else {
+            patched = (backend_patch_check() == 1 && menu_hook_in_place()) || apply_patch();
+            say("already running (%s), patch=%d: nothing else to do", result ? "busy" : uw_hdmi_last()->line, patched);
+            say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440" : "NOT patched");
+            notify(!patched ? TOOL ": already running, but the patch is not in place" :
+                   menu_hook_in_place() ? TOOL ": already running, 1080i->3440x1440 hook on" : TOOL ": already running, 1080i hook off");
+            printf(TOOL " " VERSION ": already running, patch=%d\n", patched);
+            return 0;
+        }
     }
 
     /* Whoever sent this payload may wait for its output to end before going on. */
@@ -1153,21 +1205,25 @@ int main(void)
     syscall(SYS_thr_set_name, -1, "uw-patcher.elf");
 
     patched = apply_patch();
+    if (fw == TESTED_FW) uw_label_tick(1);
+    else say("label: skipped on firmware 0x%08x (NPXS40008 offsets are 0x%08x only)", fw, TESTED_FW);
     uw.ops = &backend;
     load_result = addresses_ok() ? load_libraries() : -1;
     if (!load_result) (void)uw_connect(uw_now() + 15000);   /* it may wait 10 s for the boot to end */
     say(TOOL " " VERSION " status");
     say("  firmware      : 0x%08x%s", fw, fw == TESTED_FW ? "" : addresses_ok() ? " (not tested, same code as 0x13400002)" : " (other code than 0x13400002: no mode can be changed)");
     say("  patch         : %s", patched ? "in place (0x43e003 EB 0C, 0x43fcc8 F7, 0x433c5c 02)" : "NOT in place");
-    say("  1440p menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x42c41d jmp)" :
-        menu_skipped ? "hook SKIPPED, 1440p is selected: switch to 2160p or 1080p and load uw-patcher again" : "NOT patched");
+    say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x42cac1 jmp)" :
+        menu_skipped ? "hook SKIPPED, 1080i is selected: switch to 2160p/1440p/1080p and load uw-patcher again" : "NOT patched");
+    say("  label daemon  : %s (held=%d)", fw == TESTED_FW ? "active (1080i -> 3440x1440, 1440p untouched)" : "off (fw mismatch)", uwl_nheld);
     say("  libSceIpmi    : %s (0x%08x)", ipmi_handle >= 0 ? "loaded" : "NOT loaded", (unsigned)ipmi_handle);
     say("  SceAvSetting  : %s (load 0x%08x, sceAvSettingInit 0x%08x)", uw.ipmi ? "connected" : "NOT connected",
         (unsigned)load_result, (unsigned)init_result);
     backend_diag("startup");
 
-    snprintf(text, sizeof(text), TOOL " " VERSION ": patch=%s ipmi=%s menu1440p=%s, 127.0.0.1:%d", patched ? "ok" : "FAILED",
-             uw.ipmi ? "ok" : "FAILED", menu_hook_in_place() ? "on" : menu_skipped ? "skipped" : "off", UW_PORT);
+    snprintf(text, sizeof(text), TOOL " " VERSION ": patch=%s ipmi=%s menu1080i=%s lbl=%s, 127.0.0.1:%d", patched ? "ok" : "FAILED",
+             uw.ipmi ? "ok" : "FAILED", menu_hook_in_place() ? "on" : menu_skipped ? "skipped" : "off",
+             fw == TESTED_FW ? (uwl_nheld ? "ok" : "watch") : "off", UW_PORT);
     if (fw != TESTED_FW && addresses_ok()) {
         const size_t used = strlen(text);
         snprintf(text + used, sizeof(text) - used, ". Firmware %x.%02x is not tested: please report how it goes, " REPORT_URL,

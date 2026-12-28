@@ -37,7 +37,7 @@ static int fake_menu_ultrawide(void) { return menu_uw; }
 static char logged[65536];
 static void fake_log(const char *line) { strncat(logged, line, sizeof(logged) - strlen(logged) - 2); strcat(logged, "\n"); }
 static const struct uw_backend fake = { fake_patch, fake_check, fake_init, fake_change, fake_active, fake_log, NULL, NULL,
-                                        fake_menu_ultrawide };
+                                        fake_menu_ultrawide, NULL, 0 };
 static _Atomic int server_result = -1;
 static void *serve(void *unused) { (void)unused; server_result = uw_server(&fake); return NULL; }
 

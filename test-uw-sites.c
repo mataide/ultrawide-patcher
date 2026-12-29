@@ -95,11 +95,14 @@ int mdbg_copyin(pid_t pid, const void *from, intptr_t to, size_t len) { (void)pi
 int sysctl(const int *name, unsigned count, void *out, size_t *size, const void *in, size_t in_size)
 {
     const struct kinfo_proc one = { sizeof(one), PID, TARGET };
+    const struct kinfo_proc live = { sizeof(live), 1, "init" };
     (void)name; (void)count; (void)in; (void)in_size;
     if (!out) { *size = 8 * sizeof(one); return 0; }
     memset(out, 0, *size);
-    *size = sizeof(one);
-    if (process_there) memcpy(out, &one, sizeof(one)); else *size = 0;
+    *size = 0;
+    if (process_there) { memcpy(out, &one, sizeof(one)); *size = sizeof(one); }
+    memcpy((uint8_t *)out + *size, &live, sizeof(live));
+    *size += sizeof(live);
     return 0;
 }
 int sceKernelSendNotificationRequest(int a, notify_t *request, size_t size, int b)

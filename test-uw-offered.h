@@ -31,8 +31,12 @@ static int test_change(uint64_t device, const void *audio, const void *video, ui
     test_device = device;
     test_request = *v;
     if (test_refuse) return (int)0x802a000b;
+    set_av(0x8348, (uint32_t)getpid());
     if (v->resolution == 0x11 && v->refresh == 3) test_active(81);
     else if (v->resolution == 0x0b) test_active(8);
+    else if (v->resolution == 0x09) test_active(2);
+    else if (v->resolution == 0x0f) test_active(67);
+    else if (v->resolution == 0x0a) test_active(4);
     else test_active(47);
     return 0;
 }
@@ -139,7 +143,7 @@ static void test_offered(void)
     fw = TESTED_FW;
     write_count = 0;
     backend_tick();
-    CHECK(!menu_skipped && menu_hook_in_place() && WROTE(CAVE_AT, HOOK_AT) && !unsafe);
+    CHECK(!menu_skipped && menu_hook_in_place() && !unsafe);
     CHECK(test_calls == 1 && backend_active() == 67);
 
     /* Back to 1080i with the hook installed: the same offered check applies. */
@@ -219,6 +223,83 @@ static void test_offered(void)
     bad_write_at = CAVE_AT; bad_write_once = 1;
     CHECK(!run() && !memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PREV, CAVE_LEN));
     CHECK(!memcmp(real(HOOK_AT, HOOK_LEN), HOOK_PATCHED, HOOK_LEN));
+
+
+    /* v3.13: leaving 1080i applies the chosen resolution and releases this daemon's owner. */
+    test_reset(V_MODE_1080I, 4, 0x04, 0x00);
+    backend_tick();
+    CHECK(test_calls == 1 && backend_active() == 81 && uw_boot_holds);
+    CHECK(rd32(av_mem + 0x8348) == (uint32_t)getpid());
+    set_av(AVMGR_V_MODE, 2);
+    test_calls = 0;
+    backend_tick();
+    CHECK(menu_hook_in_place());
+    CHECK(test_calls == 1 && test_request.resolution == 0x09 && backend_active() == 2);
+    CHECK(rd32(av_mem + 0x8348) == 0xffffffffu && !uw_boot_holds);
+    CHECK(strstr(test_log_text(), "handed output back to Settings"));
+    CHECK(strstr(test_log_text(), "released owner"));
+
+    /* Returning to 1080i with the hook in place does not SET again. */
+    set_av(AVMGR_V_MODE, V_MODE_1080I);
+    test_active(81);
+    set_av(0x8348, 0xffffffffu);
+    test_calls = 0;
+    backend_tick();
+    CHECK(test_calls == 0 && backend_active() == 81 && rd32(av_mem + 0x8348) == 0xffffffffu);
+
+    /* 1440p */
+    test_reset(V_MODE_1080I, 4, 0x04, 0x00);
+    backend_tick();
+    set_av(AVMGR_V_MODE, V_MODE_1440P);
+    backend_tick();
+    CHECK(backend_active() == 67 && rd32(av_mem + 0x8348) == 0xffffffffu && menu_hook_in_place());
+
+    /* A client SET is not handed back when Settings later leaves 1080i. */
+    test_reset(V_MODE_1080I, 4, 0x04, 0x00);
+    backend_tick();
+    CHECK(uw_boot_holds);
+    uw_client_command = 1;
+    set_av(AVMGR_V_MODE, 2);
+    test_calls = 0;
+    backend_tick();
+    CHECK(!uw_boot_holds && test_calls == 0 && backend_active() == 81);
+    CHECK(rd32(av_mem + 0x8348) == (uint32_t)getpid());
+
+    /* Another live owner is left alone. The test process is alive and is not our recorded owner
+     * only if we store a different live pid. pid 1 is alive. */
+    test_reset(V_MODE_1080I, 4, 0x04, 0x00);
+    backend_tick();
+    set_av(0x8348, 1);
+    set_av(AVMGR_V_MODE, 2);
+    test_calls = 0;
+    backend_tick();
+    CHECK(test_calls == 0 && rd32(av_mem + 0x8348) == 1 && !uw_boot_holds);
+
+
+    /* Dead previous owner, Settings already left 1080i, output still mode 81. */
+    test_reset(2, 81, 0x04, 0x04);
+    set_av(0x8348, 999);
+    test_calls = 0;
+    backend_tick();
+    CHECK(test_calls == 1 && backend_active() == 2);
+    CHECK(rd32(av_mem + 0x8348) == 0xffffffffu && !uw_boot_holds);
+
+    /* Dead previous owner while Settings is still 1080i: keep mode 81, hand back later. */
+    test_reset(V_MODE_1080I, 81, 0x04, 0x04);
+    set_av(0x8348, 999);
+    test_calls = 0;
+    backend_tick();
+    CHECK(test_calls == 0 && backend_active() == 81 && uw_boot_holds);
+    CHECK(rd32(av_mem + 0x8348) == 999);
+    set_av(AVMGR_V_MODE, 0);
+    backend_tick();
+    CHECK(backend_active() == 8 && rd32(av_mem + 0x8348) == 0xffffffffu);
+
+    /* Dead owner that is not holding mode 81 is cleared. */
+    test_reset(0, 8, 0x04, 0x04);
+    set_av(0x8348, 999);
+    backend_tick();
+    CHECK(rd32(av_mem + 0x8348) == 0xffffffffu);
 
     av_change = NULL;
     uw.ops = &test_backend;

@@ -80,7 +80,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.12"
+#define VERSION     "v3.13"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -1209,8 +1209,175 @@ static void log_monitor_caps(const char *when, const char *what, int offered, in
     say("%s: %s (offered+0x392=%s in_use+0x392=%s)", when, what, cap_text(offered, a), cap_text(used, b));
 }
 
+
+/* v3.13: the startup SET of mode 81 makes this daemon the video owner (AvManager+0x8348).
+ * While it owns the output, a later Settings resolution is ignored. When Settings leaves
+ * 1080i, ask for the resolution Settings now names, then clear the owner if it is still us.
+ * The menu hook is installed once Settings leaves 1080i, so returning to 1080i is the
+ * system's own mode 81 with owner 0xffffffff. A client command on port 9440 clears
+ * uw_boot_holds, so that request is not handed back. */
+#define AVMGR_OWNER_PID 0x8348ul
+static int uw_boot_holds;
+static int uw_seen_vm = -2, uw_seen_active = -2;
+static uint32_t uw_seen_owner = 0xfffffffeu;
+static int uw_handback_tries;
+static long uw_handback_next_ms;
+
+static int pid_alive(uint32_t pid);
+
+static uint32_t read_owner(void)
+{
+    uint8_t raw[4];
+    if (!addresses_ok() || target_pid < 0 || read_mem(target_pid, AVMGR_VA + AVMGR_OWNER_PID, raw, sizeof(raw)))
+        return 0xfffffffeu;
+    return rd32(raw);
+}
+
+static void log_output_change(void)
+{
+    const int vm = read_v_mode();
+    const int active = backend_active();
+    const uint32_t owner = read_owner();
+    if (vm == uw_seen_vm && active == uw_seen_active && owner == uw_seen_owner) return;
+    uw_seen_vm = vm;
+    uw_seen_active = active;
+    uw_seen_owner = owner;
+    say("state: v_mode=%d active=%d owner=0x%x holds=%d hook=%s",
+        vm, active, owner, uw_boot_holds, menu_hook_in_place() ? "in place" : "not in place");
+}
+
+static const struct uw_mode *mode_for_v_mode(int vm)
+{
+    switch (vm) {
+    case 0: return uw_mode_by_id(8);    /* 1080p */
+    case 2: return uw_mode_by_id(2);    /* 720p */
+    case 4: case 5: case 19: return uw_mode_by_id(47); /* 2160p / automatic */
+    case 6: return uw_mode_by_id(67);   /* 1440p */
+    default: return NULL;
+    }
+}
+
+static int release_owner_if_self(const char *why)
+{
+    const uint32_t me = (uint32_t)getpid();
+    const uint32_t before = read_owner();
+    if (before == 0xffffffffu) {
+        say("%s: owner already 0xffffffff, nothing to release", why);
+        return 1;
+    }
+    if (before != me) {
+        const int alive = pid_alive(before);
+        if (alive != 0) {
+            say("%s: owner=0x%x is not this daemon (pid=%u) and %s: left unchanged", why, before, me,
+                alive == 1 ? "is still running" : "could not be checked");
+            return 0;
+        }
+        say("%s: owner=0x%x is a process that is gone, releasing it", why, before);
+    }
+    const uint32_t none = 0xffffffffu;
+    int wr = kernel_proc_copyin(target_pid, &none, (intptr_t)(AVMGR_VA + AVMGR_OWNER_PID), sizeof(none));
+    if (wr) wr = mdbg_copyin(target_pid, &none, (intptr_t)(AVMGR_VA + AVMGR_OWNER_PID), sizeof(none));
+    const uint32_t after = read_owner();
+    say("%s: released owner 0x%x -> 0x%x (write rc=%d)", why, before, after, wr);
+    log_output_change();
+    return after == 0xffffffffu;
+}
+
+static void hand_back_if_left_1080i(int vm)
+{
+    if (!uw_boot_holds) return;
+    if (uw_now() < uw_handback_next_ms) return;
+    const uint32_t owner = read_owner();
+    const uint32_t me = (uint32_t)getpid();
+    say("watch: Settings left 1080i (v_mode=%d) while the startup mode 81 is held (active=%d owner=0x%x)",
+        vm, backend_active(), owner);
+    if (owner != me && owner != 0xffffffffu && pid_alive(owner) != 0) {
+        say("watch: output owner=0x%x is another live process, not handing back", owner);
+        uw_boot_holds = 0;
+        return;
+    }
+    const struct uw_mode *want = mode_for_v_mode(vm);
+    if (want && backend_active() != want->id) {
+        char out[160] = { 0 };
+        say("watch: applying Settings mode %d (%dx%d) before releasing owner", want->id, want->w, want->h);
+        uw_set(want, uw_now() + UW_CALL_MS, out, sizeof(out) - 1);
+        uw_look();
+        say("watch: Settings mode result (%s, active=%d)", out, uw.active);
+    } else if (!want) {
+        say("watch: v_mode=%d has no mapped mode, releasing owner without a new request", vm);
+    }
+    if (release_owner_if_self("watch")) {
+        uw_boot_holds = 0;
+        uw_handback_tries = 0;
+        uw.ultrawide = 0;
+        uw.prev = -1;
+        say("watch: handed output back to Settings (owner=0x%x active=%d v_mode=%d hook=%s)",
+            read_owner(), backend_active(), vm, menu_hook_in_place() ? "in place" : "not in place");
+    } else {
+        uw_handback_tries++;
+        uw_handback_next_ms = uw_now() + 2000;
+        say("watch: owner release failed, retry in 2000 ms");
+    }
+}
+
+
+static int pid_alive(uint32_t pid)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    size_t size = 0;
+    uint8_t *procs;
+    int alive = 0;
+    if (pid == 0 || pid == 0xffffffffu || pid == 0xfffffffeu) return 1;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) || !(procs = malloc(size += size / 4)) ||
+        sysctl(mib, 4, procs, &size, NULL, 0))
+        return -1;
+    for (uint8_t *at = procs; at < procs + size;) {
+        struct kinfo_proc *proc = (struct kinfo_proc *)at;
+        if (proc->ki_structsize <= 0) break;
+        at += proc->ki_structsize;
+        if ((uint32_t)proc->ki_pid == pid) { alive = 1; break; }
+    }
+    free(procs);
+    return alive;
+}
+
+/* A previous uw-patcher that owned mode 81 and then exited can leave its pid in
+ * AvManager+0x8348. Adopt that hold so leaving 1080i can hand the output back. */
+static uint32_t uw_owner_noted = 0xfffffffeu;
+static void adopt_orphaned_hold(void)
+{
+    const uint32_t owner = read_owner();
+    const uint32_t me = (uint32_t)getpid();
+    if (uw_boot_holds || owner == 0xffffffffu || owner == 0xfffffffeu || owner == me) return;
+    if (backend_active() != UW_MODE_MENU_UW) {
+        if (pid_alive(owner) == 0) {
+            say("startup: owner=0x%x is gone and output is mode %d: clearing the stale owner", owner, backend_active());
+            (void)release_owner_if_self("startup");
+        }
+        return;
+    }
+    const int alive = pid_alive(owner);
+    if (alive == 0) {
+        uw_boot_holds = 1;
+        uw_boot_applied = 1;
+        say("startup: owner=0x%x is gone and output is mode 81 with Settings on 1080i: treating it as the startup hold", owner);
+    } else if (alive == 1 && uw_owner_noted != owner) {
+        uw_owner_noted = owner;
+        say("startup: owner=0x%x is another live process: not taking its output", owner);
+    }
+}
+
 static void backend_tick(void)
 {
+    adopt_orphaned_hold();
+    if (uw_client_command) {
+        uw_client_command = 0;
+        if (uw_boot_holds)
+            say("watch: a client command on port 9440 owns the output now, startup hold no longer tracked");
+        uw_boot_holds = 0;
+        uw_boot_applied = 1; /* do not put mode 81 back over an explicit client request */
+    }
+
     /* The hook skipped at startup can be written once Settings leaves 1080i. */
     if (menu_skipped && !menu_hook_in_place()) {
         const int vm = read_v_mode();
@@ -1236,7 +1403,9 @@ static void backend_tick(void)
         }
     }
     const int vm = read_v_mode();
+    log_output_change();
     if (vm != V_MODE_1080I) {
+        if (vm >= 0) hand_back_if_left_1080i(vm);
         if (vm >= 0) { uw_boot_applied = 0; uw_boot_fails = 0; uw_boot_next_ms = 0; }
         uw_boot_startup = 0;
         uw_wait_logged = -1;
@@ -1283,6 +1452,7 @@ static void backend_tick(void)
         uw_boot_startup ? "startup" : "watch", active, cap_text(offered, a), cap_text(used, b),
         menu_hook_in_place() ? "in place" : "not in place");
     char out[160] = { 0 };
+    uw_client_command = 0;
     uw_set(uw_mode_by_id(UW_MODE_MENU_UW), uw_now() + UW_CALL_MS, out, sizeof(out) - 1);
     uw_look();
     {
@@ -1294,8 +1464,10 @@ static void backend_tick(void)
     if (uw.active == UW_MODE_MENU_UW) {
         uw.prev = UW_MODE_MENU_UW; /* Settings 1080i wants mode 81: RESTORE/QUIT go back to it */
         uw_boot_applied = 1;
+        uw_boot_holds = 1;
         uw_boot_fails = 0;
         say("%s: mode 81 applied (%s)", uw_boot_startup ? "startup" : "watch", out);
+        log_output_change();
         if (menu_skipped) say("  1080i menu : Settings is still v_mode=1; hook stays deferred until Settings leaves 1080i");
     } else {
         long backoff = 2000L << (uw_boot_fails > 4 ? 4 : uw_boot_fails);
@@ -1318,7 +1490,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=312" : "watch lblv=312") : "off lblv=312");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=313" : "watch lblv=313") : "off lblv=313");
         return;
     }
     snprintf(out, size,
@@ -1338,7 +1510,7 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=312" : "watch lblv=312") : "off lblv=312");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=313" : "watch lblv=313") : "off lblv=313");
 }
 
 /* v3.10/v3.11: if the daemon dies from a fatal signal, leave a line in the log that says where.
@@ -1429,12 +1601,12 @@ int main(void)
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.12 daemon (STATUS lacks lblv=312) is running, ask it to quit
+    /* One at a time. If an older pre-v3.13 daemon (STATUS lacks lblv=313) is running, ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
         int is_cur = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lblv=312") != NULL);
+                      strstr(uw_hdmi_last()->line, "lblv=313") != NULL);
         if (!is_cur) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);
@@ -1504,6 +1676,11 @@ int main(void)
         fw == TESTED_FW ? "running" : "off");
     UW_STEP("server loop");
     result = uw_server(&backend);
+    if (!result) {
+        const int vm = read_v_mode();
+        say("quit: v_mode=%d active=%d owner=0x%x, releasing this daemon's output if it still owns it", vm, backend_active(), read_owner());
+        (void)release_owner_if_self("quit");
+    }
     say("ending: %s", result ? "the port is taken" : "asked to quit");
     if (result) notify(TOOL ": port 9440 is taken by another program");
     if (logfile) fclose(logfile);

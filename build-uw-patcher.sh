@@ -17,13 +17,18 @@ mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 flags=(-Wall -Wextra -Werror -O1 -g -pthread)
+# v3.10: kernel-memory calls go through the lock in uw_kmem.h (see there).
+wraps=()
+for f in mdbg_copyout mdbg_copyin kernel_copyout kernel_copyin kernel_get_proc kernel_proc_copyin kernel_proc_copyout kernel_get_vmem_protection kernel_mprotect kernel_dynlib_dlsym; do
+    wraps+=(-Wl,--wrap=$f)
+done
 for check in address,undefined thread; do
-    cc -std=gnu11 "${flags[@]}" -fsanitize=$check -fno-sanitize-recover=all test-uw-daemon.c -o "$work/test"
+    cc -std=gnu11 "${flags[@]}" -fsanitize=$check -fno-sanitize-recover=all "${wraps[@]}" test-uw-daemon.c -o "$work/test"
     setarch -R "$work/test"
-    cc -std=gnu11 "${flags[@]}" -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all test-uw-label.c -o "$work/label"
+    cc -std=gnu11 "${flags[@]}" -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all "${wraps[@]}" test-uw-label.c -o "$work/label"
     setarch -R "$work/label"
     for tool in "" -DUNPATCH; do
-        cc -std=gnu11 "${flags[@]}" $tool -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all test-uw-sites.c -o "$work/sites"
+        cc -std=gnu11 "${flags[@]}" $tool -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all "${wraps[@]}" test-uw-sites.c -o "$work/sites"
         setarch -R "$work/sites"
     done
 done
@@ -32,8 +37,8 @@ cp "$work/a.c" "$work/a.cpp"
 cc -std=c99 -D_DEFAULT_SOURCE -Wall -Wextra -Wpedantic -Werror -I. "$work/a.c" -o "$work/a"
 c++ -std=c++11 -Wall -Wextra -Wpedantic -Werror -I. "$work/a.cpp" -o "$work/a"
 echo "uw_hdmi_client.h: C99 and C++11, no warnings"
-"$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 uw-patcher.c -o "$out/$patcher" -lkernel_sys
-"$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 -DUNPATCH uw-patcher.c -o "$out/$unpatcher" -lkernel_sys
+"$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 "${wraps[@]}" uw-patcher.c -o "$out/$patcher" -lkernel_sys
+"$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 "${wraps[@]}" -DUNPATCH uw-patcher.c -o "$out/$unpatcher" -lkernel_sys
 sha256sum "$out/$patcher" "$out/$unpatcher" uw_hdmi_client.h
 
 repo=https://github.com/mataide/ultrawide-patcher

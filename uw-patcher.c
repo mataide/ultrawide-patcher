@@ -73,11 +73,14 @@
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 
+/* v3.10: kernel-memory calls are serialized by uw_kmem.h, linked with -Wl,--wrap (build-uw-patcher.sh) */
+#include "uw_kmem.h"
+
 #define TARGET      "SceSysAvControl.elf"
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.9"
+#define VERSION     "v3.10"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -908,13 +911,29 @@ static int load_libraries(void)
         setting_handle = sceKernelLoadStartModule("/system/common/lib/libSceAvSetting.sprx", 0, NULL, 0, NULL, &result);
     say("libSceAvSetting.sprx: 0x%08x", (unsigned)setting_handle);
     if (setting_handle < 0) return setting_handle;
-    init = kernel_dynlib_dlsym(getpid(), (uint32_t)setting_handle, "sceAvSettingInit");
-    change = kernel_dynlib_dlsym(getpid(), (uint32_t)setting_handle, "sceAvControlChangeOutputMode");
+    /* v3.10: v3.9 got 0 for both symbols in 2 of 3 runs (kernel reads racing with the label thread's
+     * kernel reads, see uw_kmem.h). Resolve under the kernel-memory lock, retry, and if the handle
+     * still gives nothing, look the library up again (a fresh load returns its handle). */
+    for (int attempt = 1; attempt <= 6; attempt++) {
+        init = kernel_dynlib_dlsym(getpid(), (uint32_t)setting_handle, "sceAvSettingInit");
+        change = kernel_dynlib_dlsym(getpid(), (uint32_t)setting_handle, "sceAvControlChangeOutputMode");
+        if (init && change) break;
+        say("libSceAvSetting: attempt %d: handle 0x%08x sceAvSettingInit=0x%lx sceAvControlChangeOutputMode=0x%lx",
+            attempt, (unsigned)setting_handle, (unsigned long)init, (unsigned long)change);
+        if (attempt == 3) {
+            int again = sceKernelLoadStartModule("/system/common/lib/libSceAvSetting.sprx", 0, NULL, 0, NULL, &result);
+            say("libSceAvSetting.sprx loaded again: 0x%08x (result %d)", (unsigned)again, result);
+            if (again >= 0) setting_handle = again;
+        }
+        usleep(200000);
+    }
     if (!init || !change || init - change != AVS_INIT - AVS_CHANGE) {
         say("libSceAvSetting: sceAvSettingInit=0x%lx sceAvControlChangeOutputMode=0x%lx, not the known library",
             (unsigned long)init, (unsigned long)change);
         return -1;
     }
+    say("libSceAvSetting: sceAvSettingInit=0x%lx sceAvControlChangeOutputMode=0x%lx base=0x%lx",
+        (unsigned long)init, (unsigned long)change, (unsigned long)(init - AVS_INIT));
     base = init - AVS_INIT;
     for (size_t i = 0; i < sizeof(ipmi_slots) / sizeof(ipmi_slots[0]); i++) {
         const uint64_t value = *(volatile uint64_t *)(base + (intptr_t)ipmi_slots[i]);
@@ -1205,7 +1224,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=39" : "watch lblv=39") : "off lblv=39");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=310" : "watch lblv=310") : "off lblv=310");
         return;
     }
     snprintf(out, size,
@@ -1225,8 +1244,35 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=39" : "watch lblv=39") : "off lblv=39");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=310" : "watch lblv=310") : "off lblv=310");
 }
+
+/* v3.10: if the daemon dies from a fatal signal, leave a line in the log that says where. */
+static volatile const char *uw_step = "start";
+static void uw_crash_marker(int sig)
+{
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf), "[crash] " TOOL " " VERSION " pid=%d got signal %d during step: %s\n",
+                     getpid(), sig, (const char *)uw_step);
+    if (logfile && n > 0) {
+        ssize_t w = write(fileno(logfile), buf, (size_t)n);
+        (void)w;
+        fsync(fileno(logfile));
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void uw_install_crash_marker(void)
+{
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = uw_crash_marker;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+}
+#define UW_STEP(name) (uw_step = (name))
 
 static void open_log(void)
 {
@@ -1250,6 +1296,7 @@ int main(void)
 
     signal(SIGPIPE, SIG_IGN);
     open_log();
+    uw_install_crash_marker();
     if (!logfile) notify(TOOL ": can't write " LOG);
     fw = kernel_get_fw_version();
     say("---- " TOOL " " VERSION " starting, pid=%d firmware=0x%08x", getpid(), fw);
@@ -1257,12 +1304,12 @@ int main(void)
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.9 daemon (STATUS lacks lblv=39) is running (STATUS lacks lbl=), ask it to quit
+    /* One at a time. If an older pre-v3.10 daemon (STATUS lacks lblv=310) is running (STATUS lacks lbl=), ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
         int is_v36 = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lblv=39") != NULL);
+                      strstr(uw_hdmi_last()->line, "lblv=310") != NULL);
         if (!is_v36) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);
@@ -1289,12 +1336,17 @@ int main(void)
     }
     syscall(SYS_thr_set_name, -1, "uw-patcher.elf");
 
+    UW_STEP("apply_patch");
     patched = apply_patch();
+    UW_STEP("label watcher start");
     if (fw == TESTED_FW) uw_label_start();
     else say("label: skipped on firmware 0x%08x (NPXS40008 offsets are 0x%08x only)", fw, TESTED_FW);
     uw.ops = &backend;
+    UW_STEP("load libSceIpmi/libSceAvSetting");
     load_result = addresses_ok() ? load_libraries() : -1;
+    UW_STEP("connect to the AV service");
     if (!load_result) (void)uw_connect(uw_now() + 15000);   /* it may wait 10 s for the boot to end */
+    UW_STEP("startup status");
     say(TOOL " " VERSION " status");
     say("  firmware      : 0x%08x%s", fw, fw == TESTED_FW ? "" : addresses_ok() ? " (not tested, same code as 0x13400002)" : " (other code than 0x13400002: no mode can be changed)");
     say("  patch         : %s", patched ? "in place (0x43e003 EB 0C, 0x43fcc8 F7, 0x433c5c 02)" : "NOT in place");
@@ -1304,7 +1356,11 @@ int main(void)
     say("  libSceIpmi    : %s (0x%08x)", ipmi_handle >= 0 ? "loaded" : "NOT loaded", (unsigned)ipmi_handle);
     say("  SceAvSetting  : %s (load 0x%08x, sceAvSettingInit 0x%08x)", uw.ipmi ? "connected" : "NOT connected",
         (unsigned)load_result, (unsigned)init_result);
+    say("  kernel lock   : %lu calls, %lu waited for another thread (v3.10 serializes kernel-memory calls)",
+        uw_kmem_calls, uw_kmem_waits);
+    UW_STEP("startup diag");
     backend_diag("startup");
+    UW_STEP("startup notify");
 
     snprintf(text, sizeof(text), TOOL " " VERSION ": patch=%s ipmi=%s menu1080i=%s lbl=%s, 127.0.0.1:%d", patched ? "ok" : "FAILED",
              uw.ipmi ? "ok" : "FAILED", menu_hook_in_place() ? "on" : menu_skipped ? "skipped" : "off",
@@ -1315,6 +1371,9 @@ int main(void)
                  fw >> 24, fw >> 16 & 0xff);
     }
     notify(text);
+    say("startup: entering the server loop (label watcher thread %s)",
+        fw == TESTED_FW ? "running" : "off");
+    UW_STEP("server loop");
     result = uw_server(&backend);
     say("ending: %s", result ? "the port is taken" : "asked to quit");
     if (result) notify(TOOL ": port 9440 is taken by another program");

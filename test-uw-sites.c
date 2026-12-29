@@ -43,6 +43,9 @@ static void look_safe(void)
     if (!memcmp(real(HOOK_AT, HOOK_LEN), HOOK_PATCHED, 5) && memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN)) unsafe++;
 }
 uint32_t kernel_get_fw_version(void) { return firmware; }
+/* v3.10: uw_kmem.h wraps these too; uw-patcher never calls them, the stubs only satisfy the link. */
+int32_t kernel_copyin(const void *from, intptr_t to, size_t len) { (void)from; (void)to; (void)len; return -1; }
+int kernel_proc_copyout(pid_t pid, intptr_t from, void *to, size_t len) { (void)pid; (void)from; (void)to; (void)len; return -1; }
 intptr_t kernel_get_proc(pid_t pid) { return pid == PID ? 0x10000 : 0; }
 int kernel_copyout(intptr_t from, void *to, size_t len)
 {

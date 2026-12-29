@@ -1,0 +1,133 @@
+/* uw_kmem.h -- v3.10: one lock for every kernel-memory and credential-changing call.
+ *
+ * Since v3.7 the label watcher runs on its own thread, beside the main thread, the AV worker and
+ * the server thread. Two SDK facilities are process-wide and not safe to use from two threads:
+ *  - mdbg_copyout/mdbg_copyin raise this process's ucred (authid + caps) and restore it afterwards.
+ *    Interleaved, one thread can save the raised credentials as "original" and put them back at the
+ *    end, or restore the original ones while another thread is still inside its mdbg call.
+ *  - kernel_copyout/kernel_copyin (and kernel_get_proc, kernel_dynlib_dlsym, the vm_map helpers,
+ *    which use them) drive one shared kernel pipe pair (rw_pair.0/1). Two threads at once read
+ *    each other's data or fail.
+ * v3.9 on the console: libSceAvSetting symbols resolved to 0 in 2 of 3 runs, and the daemon died
+ * during its startup status, with the label watcher never logging a scan.
+ *
+ * The wrappers are linked with -Wl,--wrap=<name> (build-uw-patcher.sh), so every call to <name>,
+ * including calls made inside the SDK's own functions, goes through the lock. Included once, by
+ * uw-patcher.c. */
+#pragma once
+
+static pthread_mutex_t uw_kmem_mutex;
+static pthread_once_t uw_kmem_once = PTHREAD_ONCE_INIT;
+static volatile unsigned long uw_kmem_calls, uw_kmem_waits;
+
+static void uw_kmem_init(void)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&uw_kmem_mutex, &a);
+    pthread_mutexattr_destroy(&a);
+}
+
+static void uw_kmem_lock(void)
+{
+    pthread_once(&uw_kmem_once, uw_kmem_init);
+    if (pthread_mutex_trylock(&uw_kmem_mutex) != 0) {
+        __atomic_add_fetch(&uw_kmem_waits, 1, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&uw_kmem_mutex);
+    }
+    __atomic_add_fetch(&uw_kmem_calls, 1, __ATOMIC_RELAXED);
+}
+
+static void uw_kmem_unlock(void) { pthread_mutex_unlock(&uw_kmem_mutex); }
+
+extern int __real_mdbg_copyout(pid_t, intptr_t, void *, size_t);
+extern int __real_mdbg_copyin(pid_t, const void *, intptr_t, size_t);
+extern int32_t __real_kernel_copyout(intptr_t, void *, size_t);
+extern int32_t __real_kernel_copyin(const void *, intptr_t, size_t);
+extern intptr_t __real_kernel_get_proc(pid_t);
+extern int __real_kernel_proc_copyin(pid_t, const void *, intptr_t, size_t);
+extern int __real_kernel_proc_copyout(pid_t, intptr_t, void *, size_t);
+extern int __real_kernel_get_vmem_protection(pid_t, intptr_t, size_t);
+extern int __real_kernel_mprotect(pid_t, intptr_t, size_t, int);
+extern intptr_t __real_kernel_dynlib_dlsym(pid_t, uint32_t, const char *);
+
+int __wrap_mdbg_copyout(pid_t pid, intptr_t addr, void *buf, size_t len)
+{
+    uw_kmem_lock();
+    int rc = __real_mdbg_copyout(pid, addr, buf, len);
+    uw_kmem_unlock();
+    return rc;
+}
+
+int __wrap_mdbg_copyin(pid_t pid, const void *buf, intptr_t addr, size_t len)
+{
+    uw_kmem_lock();
+    int rc = __real_mdbg_copyin(pid, buf, addr, len);
+    uw_kmem_unlock();
+    return rc;
+}
+
+int32_t __wrap_kernel_copyout(intptr_t from, void *to, size_t len)
+{
+    uw_kmem_lock();
+    int32_t rc = __real_kernel_copyout(from, to, len);
+    uw_kmem_unlock();
+    return rc;
+}
+
+int32_t __wrap_kernel_copyin(const void *from, intptr_t to, size_t len)
+{
+    uw_kmem_lock();
+    int32_t rc = __real_kernel_copyin(from, to, len);
+    uw_kmem_unlock();
+    return rc;
+}
+
+intptr_t __wrap_kernel_get_proc(pid_t pid)
+{
+    uw_kmem_lock();
+    intptr_t rc = __real_kernel_get_proc(pid);
+    uw_kmem_unlock();
+    return rc;
+}
+
+int __wrap_kernel_proc_copyin(pid_t pid, const void *buf, intptr_t addr, size_t len)
+{
+    uw_kmem_lock();
+    int rc = __real_kernel_proc_copyin(pid, buf, addr, len);
+    uw_kmem_unlock();
+    return rc;
+}
+
+int __wrap_kernel_proc_copyout(pid_t pid, intptr_t addr, void *buf, size_t len)
+{
+    uw_kmem_lock();
+    int rc = __real_kernel_proc_copyout(pid, addr, buf, len);
+    uw_kmem_unlock();
+    return rc;
+}
+
+int __wrap_kernel_get_vmem_protection(pid_t pid, intptr_t addr, size_t len)
+{
+    uw_kmem_lock();
+    int rc = __real_kernel_get_vmem_protection(pid, addr, len);
+    uw_kmem_unlock();
+    return rc;
+}
+
+int __wrap_kernel_mprotect(pid_t pid, intptr_t addr, size_t len, int prot)
+{
+    uw_kmem_lock();
+    int rc = __real_kernel_mprotect(pid, addr, len, prot);
+    uw_kmem_unlock();
+    return rc;
+}
+
+intptr_t __wrap_kernel_dynlib_dlsym(pid_t pid, uint32_t handle, const char *name)
+{
+    uw_kmem_lock();
+    intptr_t rc = __real_kernel_dynlib_dlsym(pid, handle, name);
+    uw_kmem_unlock();
+    return rc;
+}

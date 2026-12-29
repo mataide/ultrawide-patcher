@@ -25,6 +25,7 @@ static unsigned long bad_write_at;      /* a write here fails half way */
 static int bad_write_says_ok;           /* and reports success all the same */
 static unsigned long bad_write_once;
 static int v_mode_after_cave = -1;
+static unsigned long test_fail_read;
 static char told[4096];
 
 const off_t KERNEL_OFFSET_PROC_P_VMSPACE = 0x200;
@@ -40,7 +41,8 @@ static void set_av(unsigned long at, uint32_t value) { memcpy(av_mem + at, &valu
 /* What must hold at every moment: a hook that jumps has its whole cave. */
 static void look_safe(void)
 {
-    if (!memcmp(real(HOOK_AT, HOOK_LEN), HOOK_PATCHED, 5) && memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN)) unsafe++;
+    if (!memcmp(real(HOOK_AT, HOOK_LEN), HOOK_PATCHED, 5) && memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN) &&
+        memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PREV, CAVE_LEN)) unsafe++;
 }
 uint32_t kernel_get_fw_version(void) { return firmware; }
 /* v3.10: uw_kmem.h wraps these too; uw-patcher never calls them, the stubs only satisfy the link. */
@@ -83,6 +85,7 @@ int kernel_mprotect(pid_t pid, intptr_t at, size_t len, int prot) { (void)pid; (
 intptr_t kernel_dynlib_dlsym(pid_t pid, uint32_t handle, const char *name) { (void)pid; (void)handle; (void)name; return 0; }
 int mdbg_copyout(pid_t pid, intptr_t from, void *to, size_t len)
 {
+    if (test_fail_read && (unsigned long)from <= test_fail_read && test_fail_read < (unsigned long)from + len) return -1;
     const uint8_t *at = real((unsigned long)from, len);
     if (pid != PID || !at) return -1;
     memcpy(to, at, len);
@@ -131,6 +134,7 @@ static void fresh(void)
     bad_write_at = bad_write_once = 0;
     bad_write_says_ok = 0;
     v_mode_after_cave = -1;
+    test_fail_read = 0;
     write_count = unsafe = 0;
     told[0] = 0;
 }
@@ -216,6 +220,8 @@ static void other_firmware(void (*state)(void))
     CHECK(tried == 498 && refused == tried && tested_goes_on == ANCHORS);
 }
 
+#include "test-uw-offered.h"
+
 int main(void)
 {
     /* The tables of uw-patcher.c against the dump. */
@@ -245,6 +251,7 @@ int main(void)
     refusals(on_1320);
     expect_original();
     other_firmware(all_five);
+    test_offered();
     printf("test-uw-sites (unpatcher): %d checks, %d failed\n", checks, failed);
 #else
     char line[512];
@@ -263,7 +270,7 @@ int main(void)
 
     /* 1440p is selected: sites 1 to 3 and the service go on, the hook waits for the next load. */
     fresh(); set_av(AVMGR_V_MODE, V_MODE_1080I);
-    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c) && menu_skipped && strstr(told, "hook skipped"));
+    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c) && menu_skipped && strstr(told, "the menu hook is installed automatically when Settings leaves 1080i"));
     CHECK(!memcmp(real(CAVE_VA, CAVE_WIN), REAL_CAVE, CAVE_WIN) && !memcmp(real(HOOK_VA, HOOK_WIN), REAL_HOOK, HOOK_WIN));
     CHECK(backend_patch_check() == 1 && !menu_hook_in_place());
     CHECK(run() && untouched() && menu_skipped);
@@ -323,6 +330,7 @@ int main(void)
         CHECK(__wrap_kernel_get_proc(PID) == 0x10000);
         CHECK(uw_kmem_early == e0 + 2 && uw_kmem_calls == c0 + 1);
     }
+    test_offered();
     printf("test-uw-sites (patcher): %d checks, %d failed\n", checks, failed);
 #endif
     return failed != 0;

@@ -80,7 +80,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.11"
+#define VERSION     "v3.12"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -171,7 +171,8 @@ static const uint8_t SITE3_CTX[SITE3_LEN] = {   /* 0x433c48..0x433c6c, site byte
  *   movabs r8, 0xa00000003 (10 bytes) -> jmp 0x49b384; nop5.
  * Site 4, the cave: 50 of the 60 int3 bytes at 0x49b384..0x49b3bf.
  *
- *   49b384  test byte [rsi+0x392], 4     rsi = monitor copy in use (AvManager+0x3b20)
+ *   49b384  test byte [rsi-0x6e], 4      rsi = monitor copy in use (AvManager+0x3b20);
+ *                                        -0x6e = 0x3720 + 0x392 - 0x3b20: the offered capabilities
  *   49b38b  jne  49b3a0
  *   49b38d  movabs r8, 0xa00000003       no 21:9: original 1080i (res=0xa, ref=3)
  *   49b397  or   r10, 0x400              original mode 4
@@ -196,6 +197,13 @@ static const uint8_t LEGACY_HOOK_ORIG[LEGACY_HOOK_LEN]    = { 0x48, 0x8d, 0x0d, 
 static const uint8_t LEGACY_HOOK_PATCHED[LEGACY_HOOK_LEN] = { 0xe9, 0x62, 0xef, 0x06, 0x00, 0x66, 0x90 };
 
 static const uint8_t CAVE_PATCHED[CAVE_LEN] = {
+    0xf6, 0x86, 0x92, 0xff, 0xff, 0xff, 0x04, 0x75, 0x13, 0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a,
+    0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x04, 0x00, 0x00, 0xeb, 0x11, 0x49, 0xb8, 0x03, 0x00,
+    0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x51, 0x00, 0x00, 0xe9, 0x1c, 0x17,
+    0xf9, 0xff,
+};
+/* v3.6-v3.11 cave: it read the in-use copy. Recognized so that an upgrade or an unpatch works without a reboot. */
+static const uint8_t CAVE_PREV[CAVE_LEN] = {
     0xf6, 0x86, 0x92, 0x03, 0x00, 0x00, 0x04, 0x75, 0x13, 0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a,
     0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x04, 0x00, 0x00, 0xeb, 0x11, 0x49, 0xb8, 0x03, 0x00,
     0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x51, 0x00, 0x00, 0xe9, 0x1c, 0x17,
@@ -662,6 +670,7 @@ static int apply_patch(void)
         if (!st->have) { states_ok = 0; continue; }
         st->is_orig = !memcmp(st->pre + st->site_off, st->orig, st->len);
         st->is_patched = !memcmp(st->pre + st->site_off, st->patched, st->len);
+        if (k == CAVE && !memcmp(st->pre + st->site_off, CAVE_PREV, CAVE_LEN)) st->is_patched = 1;
         if (!st->is_orig && !st->is_patched) states_ok = 0;
     }
 
@@ -700,13 +709,16 @@ static int apply_patch(void)
             if (k == HOOK && st->is_patched && v_mode == V_MODE_1080I)
                 say("  warning: 1080i/3440x1440 is selected in Settings (v_mode=1) while the hook is removed");
 #else
-            /* The 10-byte hook write is not atomic and 0x42cac1 runs when 1080i (v_mode=1) is selected. */
-            if (k >= CAVE && sites[HOOK].is_orig) {
+            /* The 10-byte hook write is not atomic and 0x42cac1 runs when 1080i (v_mode=1) is selected.
+             * The same holds for replacing a v3.6-v3.11 cave that an existing hook jumps to. */
+            const int old_live_cave = !sites[HOOK].is_orig &&
+                !memcmp(sites[CAVE].pre + sites[CAVE].site_off, CAVE_PREV, CAVE_LEN);
+            if (k >= CAVE && (sites[HOOK].is_orig || old_live_cave)) {
                 const int now = read_v_mode();
                 if (now == V_MODE_1080I || now < 0) {
                     menu_skipped = 1;
                     say("  1080i menu hook SKIPPED at 0x%lx: v_mode=%d%s", st->addr, now,
-                        now < 0 ? " can't be read" : " is active. Switch PS5 Settings to 2160p, 1440p or 1080p and load uw-patcher again");
+                        now < 0 ? " can't be read" : " is active. The daemon installs it when Settings leaves 1080i");
                     break;
                 }
             }
@@ -726,6 +738,12 @@ static int apply_patch(void)
                 failed = 1;
 #ifndef UNPATCH
                 if (k == HOOK || (k == CAVE && sites[HOOK].is_orig)) roll_back(st, &mi);
+                else if (k == CAVE && !memcmp(st->pre + st->site_off, CAVE_PREV, CAVE_LEN)) {
+                    int undo = write_bytes(CAVE_AT, CAVE_PREV, CAVE_LEN, &mi) ||
+                               !site_is(st, CAVE_PREV);
+                    say("  site 0x%lx restored to the previous cave: %s", st->addr,
+                        undo ? "FAILED, reboot the PS5" : "ok");
+                }
 #endif
             }
         }
@@ -804,7 +822,7 @@ static int apply_patch(void)
             }
             fprintf(f, "  v_mode=%d 1440p_confirmed=%d\n", v_mode, confirmed);
             if (menu_skipped)
-                fprintf(f, "  1440p menu hook SKIPPED: switch PS5 Settings to 2160p or 1080p and load uw-patcher again\n");
+                fprintf(f, "  1080i menu hook SKIPPED: the daemon installs it when Settings leaves 1080i\n");
             fprintf(f, "  wrote: %s\n", wrote_any ? "yes" : "no");
             fprintf(f, "\nVERDICT: %s  (%s)\n", verdict, overall_pass ? "PASS" : "FAIL");
             sync_file(f);
@@ -821,7 +839,7 @@ static int apply_patch(void)
                  "Please report it with " OUT "/summary.txt: " REPORT_URL, fw >> 24, fw >> 16 & 0xff);
         notify(msg);
     } else if (menu_skipped) {
-        notify(TOOL ": 1080i menu hook skipped. Set 2160p/1440p/1080p in Settings and load " TOOL " again");
+        notify(TOOL " " VERSION ": running; the menu hook is installed automatically when Settings leaves 1080i");
     } else if (!overall_pass || wrote_any) {
         char msg[256];
         snprintf(msg, sizeof(msg), TOOL ": %s (wrote=%s)", verdict, wrote_any ? "yes" : "no");
@@ -1035,6 +1053,7 @@ static int diag_cave_ok, diag_hook_ok;
 static const char *diag_cave_state(void)
 {
     return !diag_cave_ok ? "unreadable" : !memcmp(diag_cave, CAVE_PATCHED, CAVE_LEN) ? "cave" :
+           !memcmp(diag_cave, CAVE_PREV, CAVE_LEN) ? "old-cave" :
            !memcmp(diag_cave, CAVE_CTX + (CAVE_AT - CAVE_VA), CAVE_LEN) ? "cc" : "unexpected";
 }
 
@@ -1114,6 +1133,8 @@ static void backend_diag(const char *when)
     say("  fake +0x4760  : 0x%08x", rd32(diag_av + 0x4760));
     diag_monitor("offered", AVMGR_MON_ORIG);
     diag_monitor("in use", AVMGR_MON_USED);
+    say("  21:9 check    : offered+0x392=0x%02x in_use+0x392=0x%02x (decision uses offered)",
+        diag_av[AVMGR_MON_ORIG + MON_CAP_392], diag_av[AVMGR_MON_USED + MON_CAP_392]);
     say("  output +0x4db8: mode=%d res=0x%x ref=0x%x asp=0x%x enc=0x%x range=0x%x color=0x%x depth=0x%x content=0x%x owner=0x%x",
         backend_active(), rd32(diag_av + AVMGR_CUR_HDMI + 0x14), rd32(diag_av + AVMGR_CUR_HDMI + 0x10),
         rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), rd32(diag_av + AVMGR_CUR_HDMI),
@@ -1124,22 +1145,42 @@ static void backend_diag(const char *when)
 
 /* Compact copy of the same state, appended to the STATUS reply. Kept short: the client's
  * reply line holds 383 characters. */
-/* 1 when the monitor copy mode negotiation reads (AvManager+0x3b20, the cave's rsi) offers 21:9. */
+/* v3.12: capabilities of both blocks. Only the offered one decides: the in-use copy is filtered
+ * and loses bit 2 while the output is real 1080i. Each value is -1 when it can't be read. */
+static int monitor_caps(int *used)
+{
+    uint8_t cap = 0;
+    int offered = -1;
+    *used = -1;
+    if (!addresses_ok() || target_pid < 0) return -1;
+    if (!read_mem(target_pid, AVMGR_VA + AVMGR_MON_ORIG + MON_CAP_392, &cap, 1)) offered = cap;
+    if (!read_mem(target_pid, AVMGR_VA + AVMGR_MON_USED + MON_CAP_392, &cap, 1)) *used = cap;
+    return offered;
+}
+
+static const char *cap_text(int cap, char out[8])
+{
+    if (cap < 0) return "unreadable";
+    snprintf(out, 8, "0x%02x", (unsigned)cap & 0xffu);
+    return out;
+}
+
+/* 1 when the monitor itself offers 21:9 (AvManager+0x3720 +0x392, bit 2). */
 static int monitor_offers_219(void)
 {
     uint8_t cap = 0;
-    if (!addresses_ok() || target_pid < 0 || read_mem(target_pid, AVMGR_VA + AVMGR_MON_USED + MON_CAP_392, &cap, 1))
+    if (!addresses_ok() || target_pid < 0 || read_mem(target_pid, AVMGR_VA + AVMGR_MON_ORIG + MON_CAP_392, &cap, 1))
         return -1;
-    return (cap & 4) != 0;
+    return (cap & CAP_UW1440_60) != 0;
 }
 
-/* v3.6: Settings is on 1080i (labeled 3440x1440) and the menu hook is in place, so mode 81 is the console's own choice.
- * v3.8: also when the hook was skipped because 1080i was selected at startup, if the monitor offers 21:9: the
- * daemon then puts mode 81 on screen itself (backend_tick). */
+/* Settings is on 1080i (labeled 3440x1440) and the monitor offers 21:9, so mode 81 is the console's own
+ * choice. This also holds when the hook was skipped because 1080i was selected at startup: the daemon
+ * then puts mode 81 on screen itself (backend_tick). */
 static int backend_menu_ultrawide(void)
 {
     if (read_v_mode() != V_MODE_1080I) return 0;
-    return menu_hook_in_place() || monitor_offers_219() == 1;
+    return monitor_offers_219() == 1;
 }
 
 /* v3.8: the 0x42cac1 hook only acts on new mode requests. If Settings is already on 1080i when uw-patcher
@@ -1148,61 +1189,114 @@ static int backend_menu_ultrawide(void)
  * for mode 81 through the same path as SET. Runs on the server thread while idle, never beside a client
  * command's worker call. Failures back off (2 s doubling to 30 s). Once mode 81 was applied for this stay
  * on 1080i, it is asked again only if the console went back to real 1080i (mode 4), so a mode a program
- * asked for meanwhile is not fought; a Settings choice other than 1080i is never touched. */
+ * asked for meanwhile is not fought; a Settings choice other than 1080i is never touched.
+ *
+ * v3.12: even after mode 81 is applied, Settings still holds v_mode=1 and the console can run the
+ * 0x42cac1 branch again (hotplug, renegotiation). The non-atomic 10-byte hook write therefore keeps
+ * waiting until Settings leaves 1080i. */
 #define UW_1080I_MODE 4
 static int uw_boot_applied;
 static int uw_boot_fails;
 static long uw_boot_next_ms;
-static int uw_boot_logged_nocap;
 static int uw_boot_startup = 1;
+static long uw_hook_next_ms;
+static int uw_caps_seen = -2, uw_caps_seen_used = -2;
+static int uw_wait_logged = -1;
+
+static void log_monitor_caps(const char *when, const char *what, int offered, int used)
+{
+    char a[8], b[8];
+    say("%s: %s (offered+0x392=%s in_use+0x392=%s)", when, what, cap_text(offered, a), cap_text(used, b));
+}
 
 static void backend_tick(void)
 {
     /* The hook skipped at startup can be written once Settings leaves 1080i. */
     if (menu_skipped && !menu_hook_in_place()) {
         const int vm = read_v_mode();
-        if (vm >= 0 && vm != V_MODE_1080I) {
+        if (vm >= 0 && vm != V_MODE_1080I && uw_now() >= uw_hook_next_ms) {
             say("1080i menu hook was skipped at startup and Settings is now v_mode=%d: installing it", vm);
             (void)apply_patch();
-            say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440" : "still not patched");
+            const int done = menu_hook_in_place();
+            if (!done) {
+                menu_skipped = 1;       /* try again later: apply_patch clears it before its checks */
+                uw_hook_next_ms = uw_now() + 2000;
+            } else uw_hook_next_ms = 0;
+            say("  1080i menu : %s", done ? "sends 3440x1440" : "still not patched");
         }
     }
     if (fw != TESTED_FW || uw_busy()) return;
+    {
+        int used;
+        const int offered = monitor_caps(&used);
+        if (offered != uw_caps_seen || used != uw_caps_seen_used) {
+            uw_caps_seen = offered;
+            uw_caps_seen_used = used;
+            log_monitor_caps(uw_boot_startup ? "startup" : "watch", "21:9 check, decision uses offered", offered, used);
+        }
+    }
     const int vm = read_v_mode();
     if (vm != V_MODE_1080I) {
-        if (vm >= 0) { uw_boot_applied = 0; uw_boot_fails = 0; uw_boot_next_ms = 0; uw_boot_logged_nocap = 0; }
+        if (vm >= 0) { uw_boot_applied = 0; uw_boot_fails = 0; uw_boot_next_ms = 0; }
         uw_boot_startup = 0;
+        uw_wait_logged = -1;
         return;
     }
     const int active = backend_active();
     if (active < 0 || active == UW_MODE_MENU_UW || uw_is_ultrawide(active)) {
+        if (active < 0 && uw_wait_logged != 1) {
+            int used;
+            const int offered = monitor_caps(&used);
+            log_monitor_caps(uw_boot_startup ? "startup" : "watch", "Settings is on 1080i, output mode unreadable: waiting", offered, used);
+            uw_wait_logged = 1;
+        }
         if (active == UW_MODE_MENU_UW) uw_boot_applied = 1;
         uw_boot_startup = 0;
         return;
     }
     if (uw_boot_applied && active != UW_1080I_MODE) return;
-    const int cap = monitor_offers_219();
-    if (cap != 1) {
-        if (cap == 0 && !uw_boot_logged_nocap) {
-            say("%s: Settings is on 1080i, but the monitor does not offer 21:9 (+0x392 bit 2 clear): leaving 1080i",
-                uw_boot_startup ? "startup" : "watch");
-            uw_boot_logged_nocap = 1;
+    int used;
+    const int offered = monitor_caps(&used);
+    char a[8], b[8];
+    if (offered < 0 || !(offered & CAP_UW1440_60)) {
+        if (uw_wait_logged != 2 || uw_boot_startup) {
+            if (uw_wait_logged != 2)
+                log_monitor_caps(uw_boot_startup ? "startup" : "watch", offered < 0
+                    ? "Settings is on 1080i, but the offered monitor capabilities can't be read: leaving the output"
+                    : "Settings is on 1080i, but the monitor does not offer 21:9 (offered+0x392 bit 2 clear): leaving 1080i",
+                    offered, used);
+            uw_wait_logged = 2;
         }
         return;
     }
-    if (backend_patch_check() != 1) return;
+    if (backend_patch_check() != 1) {
+        if (uw_wait_logged != 3) {
+            log_monitor_caps(uw_boot_startup ? "startup" : "watch", "Settings is on 1080i, but the SET patches are not in place: waiting", offered, used);
+            uw_wait_logged = 3;
+        }
+        return;
+    }
+    uw_wait_logged = -1;
     const long now = uw_now();
     if (now < uw_boot_next_ms) return;
-    say("%s: Settings is on 1080i -> applying mode 81 (active=%d, monitor offers 21:9, menu hook %s)",
-        uw_boot_startup ? "startup" : "watch", active, menu_hook_in_place() ? "in place" : "not in place");
+    say("%s: Settings is on 1080i -> applying mode 81 (3440x1440@59.94) (active=%d, offered+0x392=%s in_use+0x392=%s, menu hook %s)",
+        uw_boot_startup ? "startup" : "watch", active, cap_text(offered, a), cap_text(used, b),
+        menu_hook_in_place() ? "in place" : "not in place");
     char out[160] = { 0 };
     uw_set(uw_mode_by_id(UW_MODE_MENU_UW), uw_now() + UW_CALL_MS, out, sizeof(out) - 1);
     uw_look();
+    {
+        const int after = monitor_caps(&used);
+        log_monitor_caps(uw_boot_startup ? "startup" : "watch", uw.active == UW_MODE_MENU_UW
+                         ? "after SET mode 81: output is mode 81" : "after SET mode 81: output is not mode 81",
+                         after, used);
+    }
     if (uw.active == UW_MODE_MENU_UW) {
-        uw.prev = UW_MODE_MENU_UW;   /* Settings 1080i wants mode 81: RESTORE/QUIT go back to it */
+        uw.prev = UW_MODE_MENU_UW; /* Settings 1080i wants mode 81: RESTORE/QUIT go back to it */
         uw_boot_applied = 1;
         uw_boot_fails = 0;
         say("%s: mode 81 applied (%s)", uw_boot_startup ? "startup" : "watch", out);
+        if (menu_skipped) say("  1080i menu : Settings is still v_mode=1; hook stays deferred until Settings leaves 1080i");
     } else {
         long backoff = 2000L << (uw_boot_fails > 4 ? 4 : uw_boot_fails);
         if (backoff > 30000) backoff = 30000;
@@ -1224,7 +1318,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=311" : "watch lblv=311") : "off lblv=311");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=312" : "watch lblv=312") : "off lblv=312");
         return;
     }
     snprintf(out, size,
@@ -1244,7 +1338,7 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=311" : "watch lblv=311") : "off lblv=311");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=312" : "watch lblv=312") : "off lblv=312");
 }
 
 /* v3.10/v3.11: if the daemon dies from a fatal signal, leave a line in the log that says where.
@@ -1335,12 +1429,12 @@ int main(void)
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.11 daemon (STATUS lacks lblv=311) is running, ask it to quit
+    /* One at a time. If an older pre-v3.12 daemon (STATUS lacks lblv=312) is running, ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
         int is_cur = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lblv=311") != NULL);
+                      strstr(uw_hdmi_last()->line, "lblv=312") != NULL);
         if (!is_cur) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);
@@ -1381,7 +1475,7 @@ int main(void)
     say("  firmware      : 0x%08x%s", fw, fw == TESTED_FW ? "" : addresses_ok() ? " (not tested, same code as 0x13400002)" : " (other code than 0x13400002: no mode can be changed)");
     say("  patch         : %s", patched ? "in place (0x43e003 EB 0C, 0x43fcc8 F7, 0x433c5c 02)" : "NOT in place");
     say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x42cac1 jmp)" :
-        menu_skipped ? "hook SKIPPED, 1080i is selected: switch to 2160p/1440p/1080p and load uw-patcher again" : "NOT patched");
+        menu_skipped ? "hook SKIPPED, 1080i is selected: installed automatically when Settings leaves 1080i" : "NOT patched");
     say("  label daemon  : %s (starts after startup diag)", fw == TESTED_FW ? "ready (1080i -> 3440x1440, 1440p untouched)" : "off (fw mismatch)");
     say("  libSceIpmi    : %s (0x%08x)", ipmi_handle >= 0 ? "loaded" : "NOT loaded", (unsigned)ipmi_handle);
     say("  SceAvSetting  : %s (load 0x%08x, sceAvSettingInit 0x%08x)", uw.ipmi ? "connected" : "NOT connected",

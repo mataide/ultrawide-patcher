@@ -127,3 +127,7 @@ SDK=/path/to/ps5-payload-sdk ./build-uw-patcher.sh
 ## License
 
 [GPL-3.0](LICENSE)
+
+## Startup in 1080i (v3.12)
+
+If PS5 Settings is already on the 1080i option (labeled 3440x1440) when the patcher loads, and the monitor reports 21:9 support, the patcher switches the output to 3440x1440 at 59.94 Hz automatically. The menu hook is installed automatically once you choose another resolution.

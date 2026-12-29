@@ -74,7 +74,8 @@ struct uw_backend {
      * is in place. Then mode 81 is the mode the console is meant to be in, and SET saves it to
      * restore to. (Before v3.6 the menu hook was on 1440p, v_mode=6.) */
     int (*menu_ultrawide)(void);
-    /* Optional (v3.6): called periodically on the server thread while idle (every tick_ms ms). */
+    /* Optional: called on the server thread while idle (every tick_ms ms) and after each client.
+     * v3.8 uses it to apply mode 81 when Settings is already on 1080i and to install a skipped hook. */
     void (*tick)(void);
     int tick_ms;
 };

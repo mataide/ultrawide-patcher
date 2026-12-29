@@ -163,22 +163,18 @@ static void fresh(void)
     logged[0] = 0;
     fake_ms = 100000;
     /* the watcher as a new process has it */
-    uwl_ncopies = 0; uwl_label_ok = 0; uwl_last_full_scan_ms = -1000000; uwl_last_pid_check_ms = 0;
+    uwl_ncopies = 0; uwl_label_ok = 0; uwl_last_pid_check_ms = 0;
     uwl_stat_summary_ms = 0; uwl_stat_last_poll_ms = 0;
-    uwl_nregions = uwl_regions_trunc = uwl_map_ok = uwl_nseen = uwl_ncur = uwl_nheld = uwl_nfails = 0;
-    uwl_nmatches = uwl_scan_errs = uwl_quiet = uwl_scan_full = uwl_full_fb_done = 0;
-    uwl_stop_on_match = uwl_early_stopped = uwl_missing_logged = uwl_map_fail_logged = 0;
-    uwl_first_notified = uwl_have_last = 0;
+    uwl_nregions = uwl_regions_trunc = uwl_map_ok = uwl_nfails = 0;
+    uwl_nmatches = 0;
+    uwl_missing_logged = 0;
     uwl_shell_pid = -1;
     uwl_nlasts = 0; uwl_search_since_ms = -1; uwl_pass_tier = 0; uwl_next_page_ms = 0; uwl_next_full_ms = 0;
     uwl_stat_last_hits = uwl_stat_aligned = uwl_stat_page = uwl_stat_fulltier = uwl_stat_aligned_passes = 0;
-    uwl_last_full = uwl_last_verify = 0;
-    uwl_full_scans = uwl_patches = uwl_repatches = uwl_last_base = 0;
+    uwl_patches = uwl_repatches = 0;
 }
 /* v3.7: one pass of the dedicated watcher thread. */
 static void tick(long after_ms) { fake_ms += after_ms; uwl_watch_step(); }
-#define uwl_nheld uwl_ncopies
-#define uwl_held uwl_copies
 
 /* Region r holds exactly the loaded bundle, with every site as `patched` says. */
 static int region_is(const struct fake_region *r, unsigned long page_off, int patched)
@@ -225,7 +221,7 @@ static void patches_once(void)
     fresh();
     const unsigned long base = load(&A);
     tick(0);
-    CHECK(is_patched(&A) && uwl_nheld == 1 && uwl_patches == 1 && uwl_label_ok);
+    CHECK(is_patched(&A) && uwl_ncopies == 1 && uwl_patches == 1 && uwl_label_ok);
     CHECK(strstr(logged, "signature seen") && strstr(logged, "PATCHED NPXS40008"));
     /* the strings first, the bytecode that uses them last; the two 1440p sites are not written */
     static const int order[] = { 0, 1, 2, 5, 6, 7, 8 };
@@ -275,7 +271,7 @@ static void refuses_other_bundles(void)
         *real(base + signature[i], 1) ^= 0x01;
         tick(0);
         for (int k = 0; k < 8; k++) tick(500);
-        CHECK(!write_count && !uwl_nheld);
+        CHECK(!write_count && !uwl_ncopies);
     }
     fresh(); load(&A); A.prot = 1;          /* v3.7: readable is enough; the kernel write does not need rw */
     tick(0);
@@ -288,7 +284,7 @@ static void refuses_other_bundles(void)
     CHECK(!write_count);
 }
 
-/* Settings not open: searched again, but a full scan no more often than UWL_FULL_EVERY_MS. */
+/* Settings not open: the cheap tier on every poll, the whole-page and whole-byte passes only later. */
 static void rescans_no_more_than_the_limit(void)
 {
     fresh();
@@ -333,17 +329,17 @@ static void finds_a_payload_at_another_offset(void)
     fresh();
     load_at(&A, 0xc30);
     tick(0);
-    CHECK(!uwl_nheld);                      /* v3.8: not on the aligned tier */
-    for (int i = 0; i < 200 && !uwl_nheld; i++) tick(50);
-    CHECK(region_is(&A, 0xc30, 1) && uwl_nheld == 1 && strstr(logged, "tier=full"));
+    CHECK(!uwl_ncopies);                      /* v3.8: not on the aligned tier */
+    for (int i = 0; i < 200 && !uwl_ncopies; i++) tick(50);
+    CHECK(region_is(&A, 0xc30, 1) && uwl_ncopies == 1 && strstr(logged, "tier=full"));
 
     /* 4 KB boundary + 0xb30, not 1 MB aligned: the page-4k tier */
     fresh();
     load_at(&A, 0x3b30);
     tick(0);
-    CHECK(!uwl_nheld);
-    for (int i = 0; i < 200 && !uwl_nheld; i++) tick(50);
-    CHECK(region_is(&A, 0x3b30, 1) && uwl_nheld == 1 && strstr(logged, "tier=page-4k"));
+    CHECK(!uwl_ncopies);
+    for (int i = 0; i < 200 && !uwl_ncopies; i++) tick(50);
+    CHECK(region_is(&A, 0x3b30, 1) && uwl_ncopies == 1 && strstr(logged, "tier=page-4k"));
 }
 
 static void follows_the_bundle(void)
@@ -358,11 +354,11 @@ static void follows_the_bundle(void)
     A.mapped = 0; load(&B);                 /* unloaded, then loaded elsewhere */
     tick(20); tick(20);
     CHECK(is_patched(&B) && strstr(logged, "tier=aligned-1m"));
-    CHECK(is_patched(&B) && uwl_nheld == 1 && uwl_held[0].base == VA_B + TEST_OFF);
+    CHECK(is_patched(&B) && uwl_ncopies == 1 && uwl_copies[0].base == VA_B + TEST_OFF);
 
     shell_pid = PID + 1; load(&B);          /* SceShellUI started again */
     tick(UWL_PID_CHECK_MS);
-    CHECK(is_patched(&B) && uwl_nheld == 1 && strstr(logged, "pid changed"));
+    CHECK(is_patched(&B) && uwl_ncopies == 1 && strstr(logged, "pid changed"));
 }
 
 static void retries_a_failed_write(void)
@@ -378,7 +374,7 @@ static void retries_a_failed_write(void)
     tick(500);
     CHECK(!write_count);                    /* it backs off for 2 s */
     tick(2000);
-    CHECK(is_patched(&A) && uwl_nheld == 1);
+    CHECK(is_patched(&A) && uwl_ncopies == 1);
 }
 
 /* A bundle that an earlier uw-patcher already changed: nothing to write, and STATUS says ok. */

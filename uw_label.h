@@ -35,12 +35,8 @@
 #define UWL_LEGACY_PORT      9441
 #endif
 #define UWL_CHUNK            0x100000ul
-#define UWL_RESCAN_MS        500
-#define UWL_VERIFY_MS        250
 #define UWL_MAX_MATCHES      16
 #define UWL_MAX_REGIONS      16384
-#define UWL_MAX_BIG          256
-#define UWL_MAX_HOLD         16
 #define UWL_MAX_FAIL         16
 
 #define UWL_NSITES           9
@@ -134,28 +130,17 @@ static const int uwl_patch_order[UWL_NSITES]   = { 0, 1, 3, 4, 2, 5, 6, 7, 8 };
 static const int uwl_unpatch_order[UWL_NSITES] = { 8, 7, 6, 5, 2, 3, 4, 1, 0 };
 
 struct uwl_region { unsigned long start, end; uint8_t prot, max_prot; };
-struct uwl_track  { unsigned long start, end; uint8_t prot, max_prot; int checked_ro; };
-struct uwl_hold   { unsigned long base, vstart, vend; int bad_logged; };
 struct uwl_fail   { unsigned long base; int count; long next_try_ms; };
 
 static struct uwl_region uwl_regions[UWL_MAX_REGIONS];
 static int uwl_nregions, uwl_regions_trunc, uwl_map_ok;
-static struct uwl_track uwl_seen[UWL_MAX_BIG], uwl_cur[UWL_MAX_BIG];
-static int uwl_nseen, uwl_ncur;
-static struct uwl_hold uwl_held[UWL_MAX_HOLD];
-static int uwl_nheld;
 static struct uwl_fail uwl_fails[UWL_MAX_FAIL];
 static int uwl_nfails;
 static unsigned long uwl_matches[UWL_MAX_MATCHES];
-static int uwl_nmatches, uwl_scan_errs, uwl_quiet;
-static int uwl_scan_full, uwl_full_fb_done, uwl_stop_on_match, uwl_early_stopped;
-static unsigned long uwl_scan_bytes;
+static int uwl_nmatches;
 static pid_t uwl_shell_pid = -1;
-static int uwl_missing_logged, uwl_map_fail_logged, uwl_first_notified;
-static long uwl_last_full, uwl_last_verify;
-static unsigned long uwl_full_scans, uwl_patches, uwl_repatches;
-static unsigned long uwl_last_base;
-static int uwl_have_last;
+static int uwl_missing_logged;
+static unsigned long uwl_patches, uwl_repatches;
 static int uwl_last_mdbg_rc, uwl_last_mdbg_err, uwl_last_kpc_rc, uwl_last_kpc_err;
 static const char *uwl_last_method = "none";
 
@@ -271,46 +256,7 @@ static void uwl_consider(pid_t pid, unsigned long base)
         if (uwl_matches[i] == base) return;
     if (uwl_nmatches >= UWL_MAX_MATCHES) return;
     uwl_matches[uwl_nmatches++] = base;
-    if (!uwl_quiet) say("label: found NPXS40008 Hermes payload at 0x%lx", base);
-}
-
-static int uwl_is_big(const struct uwl_region *r) { return r->end - r->start >= UWL_MIN_VMA; }
-
-static void uwl_scan_region(pid_t pid, const struct uwl_region *r)
-{
-    static uint8_t buf[UWL_CHUNK + 64];
-    unsigned long start = r->start, end = r->end;
-    if (!uwl_scan_full) {
-        unsigned long a = (start & ~0xffful) + UWL_PAYLOAD_PAGE_OFF;
-        if (a < start) a += 0x1000;
-        for (; a + 32 <= end; a += 0x1000) {
-            uint8_t hdr[32];
-            uwl_scan_bytes += 32;
-            if (uwl_read_mem(pid, a, hdr, 32)) { uwl_scan_errs++; continue; }
-            if (memcmp(hdr, UWL_SIG1, 32) == 0) {
-                int before = uwl_nmatches;
-                uwl_consider(pid, a);
-                if (uwl_stop_on_match && uwl_nmatches > before) { uwl_early_stopped = 1; return; }
-            }
-        }
-        return;
-    }
-    for (unsigned long at = start; at < end; at += UWL_CHUNK) {
-        unsigned long len = end - at;
-        if (len > UWL_CHUNK + 32) len = UWL_CHUNK + 32;
-        if (len < 32) break;
-        uwl_scan_bytes += len;
-        if (uwl_read_mem(pid, at, buf, len)) { uwl_scan_errs++; continue; }
-        unsigned long lim = len - 32;
-        for (unsigned long o = 0; o <= lim; o++) {
-            if (buf[o] != UWL_SIG1[0]) continue;
-            if (memcmp(buf + o, UWL_SIG1, 32) == 0) {
-                int before = uwl_nmatches;
-                uwl_consider(pid, at + o);
-                if (uwl_stop_on_match && uwl_nmatches > before) { uwl_early_stopped = 1; return; }
-            }
-        }
-    }
+    say("label: found NPXS40008 Hermes payload at 0x%lx", base);
 }
 
 static int uwl_preflight(pid_t pid, unsigned long base, int *need_patch, int *already_target, int unpatch, int verbose)
@@ -418,133 +364,6 @@ static int uwl_apply_one(pid_t pid, unsigned long base, int unpatch)
     return ok ? 0 : 1;
 }
 
-static int __attribute__((unused)) uwl_track_find(const struct uwl_track *arr, int n, unsigned long s, unsigned long e, uint8_t prot)
-{
-    for (int i = 0; i < n; i++)
-        if (arr[i].start == s && arr[i].end == e && arr[i].prot == prot) return i;
-    return -1;
-}
-
-static void __attribute__((unused)) uwl_collect_big(void)
-{
-    uwl_ncur = 0;
-    for (int i = 0; i < uwl_nregions && uwl_ncur < UWL_MAX_BIG; i++) {
-        if (!uwl_is_big(&uwl_regions[i])) continue;
-        int prev = uwl_track_find(uwl_seen, uwl_nseen, uwl_regions[i].start, uwl_regions[i].end, uwl_regions[i].prot);
-        uwl_cur[uwl_ncur++] = (struct uwl_track){
-            uwl_regions[i].start, uwl_regions[i].end, uwl_regions[i].prot, uwl_regions[i].max_prot,
-            prev >= 0 ? uwl_seen[prev].checked_ro : 0
-        };
-    }
-}
-
-static int __attribute__((unused)) uwl_big_changed(void)
-{
-    if (uwl_ncur != uwl_nseen) return 1;
-    for (int i = 0; i < uwl_ncur; i++)
-        if (uwl_track_find(uwl_seen, uwl_nseen, uwl_cur[i].start, uwl_cur[i].end, uwl_cur[i].prot) < 0) return 1;
-    return 0;
-}
-
-static int __attribute__((unused)) uwl_base_in_rw(unsigned long base)
-{
-    for (int i = 0; i < uwl_nregions; i++) {
-        if ((uwl_regions[i].prot & 3) != 3) continue;
-        if (base >= uwl_regions[i].start && base < uwl_regions[i].end &&
-            uwl_regions[i].end - base >= UWL_HBC_LEN)
-            return 1;
-    }
-    return 0;
-}
-
-static int __attribute__((unused)) uwl_hold_find(unsigned long base)
-{
-    for (int i = 0; i < uwl_nheld; i++)
-        if (uwl_held[i].base == base) return i;
-    return -1;
-}
-
-static void __attribute__((unused)) uwl_hold_add(unsigned long base, unsigned long vs, unsigned long ve)
-{
-    int i = uwl_hold_find(base);
-    if (i >= 0) { uwl_held[i].vstart = vs; uwl_held[i].vend = ve; return; }
-    if (uwl_nheld < UWL_MAX_HOLD) uwl_held[uwl_nheld++] = (struct uwl_hold){ base, vs, ve, 0 };
-}
-
-static void __attribute__((unused)) uwl_hold_remove(int i) { uwl_held[i] = uwl_held[--uwl_nheld]; }
-
-static int __attribute__((unused)) uwl_check_held(pid_t shell, const struct uwl_hold *h)
-{
-    int np, at;
-    if (!uwl_probe_payload(shell, h->base)) return -1;
-    if (uwl_preflight(shell, h->base, &np, &at, 0, 0)) return -2;
-    return at == UWL_NSITES ? 1 : 0;
-}
-
-static int __attribute__((unused)) uwl_patch_one_match(pid_t shell, unsigned long base, unsigned long vs, unsigned long ve, const char *why)
-{
-    int np, at;
-    if (uwl_hold_find(base) >= 0) return 1;
-    if (uwl_preflight(shell, base, &np, &at, 0, 0)) {
-        say("label: 0x%lx found (%s) but preflight failed; not writing", base, why);
-        uwl_preflight(shell, base, &np, &at, 0, 1);
-        return 0;
-    }
-    if (at == UWL_NSITES) {
-        say("label: NPXS40008 @0x%lx (%s) already patched", base, why);
-        uwl_hold_add(base, vs, ve);
-        uwl_last_base = base;
-        uwl_have_last = 1;
-        return 1;
-    }
-    if (uwl_fail_skip(base)) return 0;
-    long ts = uwl_mono_ms();
-    if (uwl_apply_one(shell, base, 0)) return 0;
-    uwl_patches++;
-    say("label: PATCHED NPXS40008 @0x%lx (%s via %s): %d site(s) written in %ld ms",
-        base, why, uwl_last_method, np, uwl_mono_ms() - ts);
-    uwl_hold_add(base, vs, ve);
-    uwl_last_base = base;
-    uwl_have_last = 1;
-    if (!uwl_first_notified) uwl_first_notified = 1;
-    return 1;
-}
-
-static int __attribute__((unused)) uwl_scan_and_patch(pid_t shell, const struct uwl_track *t, const char *why)
-{
-    struct uwl_region rg = { t->start, t->end, t->prot, 0 };
-    int before = uwl_nmatches, good = 0;
-    uwl_scan_region(shell, &rg);
-    for (int m = before; m < uwl_nmatches; m++)
-        good += uwl_patch_one_match(shell, uwl_matches[m], t->start, t->end, why);
-    return good;
-}
-
-static int __attribute__((unused)) uwl_fast_path(pid_t pid)
-{
-    if (!uwl_have_last) return 0;
-    if (uwl_base_in_rw(uwl_last_base) && uwl_probe_payload(pid, uwl_last_base)) {
-        if (uwl_patch_one_match(pid, uwl_last_base, 0, 0, "last-known")) return 1;
-    }
-    unsigned long span = 32ul * 1024 * 1024;
-    unsigned long lo = uwl_last_base > span ? uwl_last_base - span : 0;
-    unsigned long hi = uwl_last_base + span;
-    for (int i = 0; i < uwl_nregions; i++) {
-        if ((uwl_regions[i].prot & 3) != 3 || !uwl_is_big(&uwl_regions[i])) continue;
-        unsigned long a0 = uwl_regions[i].start > lo ? uwl_regions[i].start : lo;
-        unsigned long a1 = uwl_regions[i].end < hi ? uwl_regions[i].end : hi;
-        if (a0 >= a1) continue;
-        unsigned long a = (a0 & ~0xffful) + UWL_PAYLOAD_PAGE_OFF;
-        if (a < a0) a += 0x1000;
-        for (; a + 32 <= a1 && a < uwl_regions[i].end; a += 0x1000) {
-            if (a == uwl_last_base) continue;
-            if (uwl_probe_payload(pid, a) && uwl_patch_one_match(pid, a, uwl_regions[i].start, uwl_regions[i].end, "near-last-known"))
-                return 1;
-        }
-    }
-    return 0;
-}
-
 /* Stops an older standalone uw-label-patcher daemon on 127.0.0.1:9441 if one is running. */
 static void uw_label_stop_legacy(void)
 {
@@ -571,114 +390,10 @@ static void uw_label_stop_legacy(void)
     }
 }
 
-/* One periodic tick of the integrated label watcher (called every 250 ms from uw_server). */
-static void __attribute__((unused)) uw_label_tick(int force_log)
-{
-    pid_t pid = uwl_find_shellui();
-    if (pid < 0) {
-        if (!uwl_missing_logged) { say("label: SceShellUI not found; waiting"); uwl_missing_logged = 1; }
-        return;
-    }
-    uwl_missing_logged = 0;
-    if (pid != uwl_shell_pid) {
-        if (uwl_shell_pid >= 0) say("label: SceShellUI pid changed %d -> %d", uwl_shell_pid, pid);
-        else say("label: SceShellUI pid=%d", pid);
-        uwl_shell_pid = pid;
-        uwl_nseen = 0;
-        uwl_nheld = 0;
-        force_log = 1;
-    }
-    uwl_walk_map(pid);
-    if (!uwl_map_ok) {
-        if (!uwl_map_fail_logged) { say("label: SceShellUI vm_map unreadable; waiting"); uwl_map_fail_logged = 1; }
-        return;
-    }
-    uwl_map_fail_logged = 0;
-    uwl_collect_big();
-    int changed = uwl_big_changed();
-    long now = uwl_mono_ms();
-    int recheck_all = 0;
-
-    for (int i = 0; i < uwl_nheld;) {
-        if (!uwl_base_in_rw(uwl_held[i].base)) {
-            say("label: evicted unloaded NPXS40008 @0x%lx", uwl_held[i].base);
-            uwl_hold_remove(i);
-            recheck_all = 1;
-            continue;
-        }
-        i++;
-    }
-    if (uwl_nheld && (changed || force_log || now - uwl_last_verify >= UWL_VERIFY_MS)) {
-        uwl_last_verify = now;
-        for (int i = 0; i < uwl_nheld;) {
-            int st = uwl_check_held(pid, &uwl_held[i]);
-            if (st == 1) { i++; continue; }
-            if (st == 0) {
-                if (uwl_fail_skip(uwl_held[i].base)) { i++; continue; }
-                long ts = uwl_mono_ms();
-                if (!uwl_apply_one(pid, uwl_held[i].base, 0)) {
-                    uwl_repatches++;
-                    say("label: RE-PATCHED NPXS40008 @0x%lx in %ld ms", uwl_held[i].base, uwl_mono_ms() - ts);
-                    i++;
-                } else {
-                    uwl_hold_remove(i);
-                    recheck_all = 1;
-                }
-                continue;
-            }
-            if (st == -2 && !uwl_held[i].bad_logged)
-                say("label: cached NPXS40008 @0x%lx has unexpected bytes; dropped", uwl_held[i].base);
-            uwl_hold_remove(i);
-            recheck_all = 1;
-        }
-    }
-
-    int do_full = force_log || recheck_all || (uwl_nheld == 0 && now - uwl_last_full >= UWL_RESCAN_MS);
-    uwl_scan_bytes = 0;
-    uwl_scan_errs = 0;
-    uwl_nmatches = 0;
-    uwl_quiet = 1;
-    if ((do_full || changed) && uwl_nheld == 0 && uwl_have_last) {
-        if (uwl_fast_path(pid)) do_full = 0;
-    }
-    if ((do_full || changed) && uwl_nheld == 0) {
-        int scanned = 0;
-        uwl_stop_on_match = 1;
-        uwl_early_stopped = 0;
-        for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < uwl_ncur; i++) {
-                int in_arena = uwl_cur[i].start < UWL_ARENA_END && uwl_cur[i].end > UWL_ARENA_START;
-                if (in_arena != (pass == 0)) continue;
-                if ((uwl_cur[i].prot & 3) != 3) continue;
-                int is_new = uwl_track_find(uwl_seen, uwl_nseen, uwl_cur[i].start, uwl_cur[i].end, uwl_cur[i].prot) < 0;
-                if (!do_full && !is_new) continue;
-                scanned++;
-                (void)uwl_scan_and_patch(pid, &uwl_cur[i], is_new ? "new VMA" : "scan");
-            }
-        }
-        if (uwl_nmatches == 0 && uwl_nheld == 0 && !uwl_scan_full && !uwl_full_fb_done && scanned > 0) {
-            uwl_full_fb_done = 1;
-            uwl_scan_full = 1;
-            uwl_nmatches = 0;
-            for (int i = 0; i < uwl_ncur; i++) {
-                if ((uwl_cur[i].prot & 3) != 3) continue;
-                (void)uwl_scan_and_patch(pid, &uwl_cur[i], "full-fallback");
-            }
-            if (uwl_nmatches == 0) uwl_scan_full = 0;
-        }
-        uwl_stop_on_match = 0;
-        if (uwl_nheld > 0) { uwl_last_base = uwl_held[0].base; uwl_have_last = 1; }
-        if (do_full) { uwl_last_full = uwl_mono_ms(); uwl_full_scans++; }
-    }
-    memcpy(uwl_seen, uwl_cur, sizeof(struct uwl_track) * (size_t)uwl_ncur);
-    uwl_nseen = uwl_ncur;
-}
-
-
 /* ======================= v3.7 label watcher (dedicated thread) =======================
  *
  * v3.6 ran the watcher as a 250 ms tick on the 9440 server thread and decided "evicted" from the
- * vm_map (uwl_base_in_rw). Its scan read 32 bytes per 4 KB page (one mdbg_copyout syscall each), and
+ * vm_map. Its scan read 32 bytes per 4 KB page (one mdbg_copyout syscall each), and
  * kept scanning after the match, so the first patch came ~10 s after the watcher started and every
  * re-detection ~8-9 s after an "evicted".
  *
@@ -692,8 +407,6 @@ static void __attribute__((unused)) uw_label_tick(int force_log)
 #include <pthread.h>
 
 #define UWL_POLL_US        20000   /* held copy: check its bytes every 20 ms */
-#define UWL_SEARCH_US      50000   /* no copy held: targeted scan cadence */
-#define UWL_FULL_EVERY_MS  200     /* no copy held: full scan at most every 200 ms (chunked reads) */
 #define UWL_PID_CHECK_MS   1000
 #define UWL_SUMMARY_MS     60000
 #define UWL_MAX_COPIES     4
@@ -709,12 +422,10 @@ static struct uwl_copy uwl_copies[UWL_MAX_COPIES];
 static int uwl_ncopies;
 static volatile int uwl_label_ok;          /* read by the server thread for STATUS */
 static volatile int uwl_thread_started;
-static long uwl_stat_polls, uwl_stat_scans, uwl_stat_full, uwl_stat_max_loop_us, uwl_stat_max_gap_ms;
+static long uwl_stat_polls, uwl_stat_scans, uwl_stat_max_loop_us, uwl_stat_max_gap_ms;
 static long uwl_stat_last_poll_ms, uwl_stat_summary_ms;
 static unsigned long uwl_stat_scan_bytes;
-static long __attribute__((unused)) uwl_last_full_scan_ms = -1000000;
 static long uwl_last_pid_check_ms;
-static int __attribute__((unused)) uwl_gone_logged;
 
 static long uwl_mono_us(void)
 {
@@ -764,31 +475,25 @@ static void uwl_scan_region_fast(pid_t pid, const struct uwl_region *r)
         unsigned long len = r->end - at;
         if (len > UWL_CHUNK + 32) len = UWL_CHUNK + 32;
         if (len < 32) break;
-        uwl_scan_bytes += len;
         if (uwl_read_mem(pid, at, buf, len) == 0) {
             unsigned long lim = len - 32;
             for (unsigned long o = 0; o <= lim; o++) {
                 if (buf[o] != UWL_SIG1[0]) continue;
                 if (memcmp(buf + o, UWL_SIG1, 32) == 0) {
-                    int before = uwl_nmatches;
                     uwl_consider(pid, at + o);
-                    if (uwl_stop_on_match && uwl_nmatches > before) { uwl_early_stopped = 1; return; }
                 }
             }
             continue;
         }
-        uwl_scan_errs++;
         unsigned long pend = at + UWL_CHUNK < r->end ? at + UWL_CHUNK : r->end;
         for (unsigned long p = at; p + 32 <= pend; p += 0x1000) {
             unsigned long plen = pend - p < 0x1000 + 32 ? pend - p : 0x1000 + 32;
             if (plen < 32) break;
-            if (uwl_read_mem(pid, p, buf, plen)) { uwl_scan_errs++; continue; }
+            if (uwl_read_mem(pid, p, buf, plen)) continue;
             for (unsigned long o = 0; o + 32 <= plen; o++) {
                 if (buf[o] != UWL_SIG1[0]) continue;
                 if (memcmp(buf + o, UWL_SIG1, 32) == 0) {
-                    int before = uwl_nmatches;
                     uwl_consider(pid, p + o);
-                    if (uwl_stop_on_match && uwl_nmatches > before) { uwl_early_stopped = 1; return; }
                 }
             }
         }
@@ -796,46 +501,6 @@ static void uwl_scan_region_fast(pid_t pid, const struct uwl_region *r)
 }
 
 static int uwl_region_readable(const struct uwl_region *r) { return (r->prot & 1) != 0; }
-
-/* Scan for NPXS40008 copies. mode 0: near last-known (+-32 MB), 1: arena, 2: everything readable. */
-static int __attribute__((unused)) uwl_scan_for_copies(pid_t pid, int mode)
-{
-    long t0 = uwl_mono_us();
-    uwl_walk_map(pid);
-    if (!uwl_map_ok) return 0;
-    uwl_nmatches = 0;
-    uwl_scan_bytes = 0;
-    uwl_scan_errs = 0;
-    uwl_quiet = 1;
-    uwl_stop_on_match = 0;
-    unsigned long span = 32ul * 1024 * 1024;
-    for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < uwl_nregions; i++) {
-            const struct uwl_region *r = &uwl_regions[i];
-            if (!uwl_region_readable(r) || r->end - r->start < 0x2000) continue;
-            int in_arena = r->start < UWL_ARENA_END && r->end > UWL_ARENA_START;
-            if (in_arena != (pass == 0)) continue;
-            struct uwl_region sub = *r;
-            if (mode == 0) {
-                if (!uwl_have_last) continue;
-                unsigned long lo = uwl_last_base > span ? uwl_last_base - span : 0, hi = uwl_last_base + span;
-                if (sub.start < lo) sub.start = lo & ~0xffful;
-                if (sub.end > hi) sub.end = hi;
-                if (sub.start >= sub.end) continue;
-            }
-            uwl_scan_region_fast(pid, &sub);
-        }
-        if (uwl_nmatches) break;
-    }
-    uwl_stat_scans++;
-    uwl_stat_scan_bytes += uwl_scan_bytes;
-    long dt = uwl_mono_us() - t0;
-    if (uwl_nmatches || dt > 200000)
-        say("label: scan(%s) found=%d in %ld.%03ld ms, %lu KB read, %d read errors",
-            mode == 0 ? "near-last" : mode == 1 ? "arena" : "full", uwl_nmatches, dt / 1000, dt % 1000,
-            uwl_scan_bytes / 1024, uwl_scan_errs);
-    return uwl_nmatches;
-}
 
 static int uwl_copy_find(unsigned long base)
 {
@@ -848,8 +513,6 @@ static void uwl_copy_add(unsigned long base, long seen_ms)
 {
     if (uwl_copy_find(base) >= 0 || uwl_ncopies >= UWL_MAX_COPIES) return;
     uwl_copies[uwl_ncopies++] = (struct uwl_copy){ base, seen_ms, 0, 0 };
-    uwl_last_base = base;
-    uwl_have_last = 1;
 }
 
 static void uwl_copy_remove(int i)
@@ -906,8 +569,6 @@ static void uwl_remember(unsigned long base)
     if (i == UWL_LAST_MAX) i = UWL_LAST_MAX - 1;
     for (; i > 0; i--) uwl_lasts[i] = uwl_lasts[i - 1];
     uwl_lasts[0] = base;
-    uwl_last_base = base;
-    uwl_have_last = 1;
 }
 
 static int uwl_rnpshedr_before(pid_t pid, unsigned long base)
@@ -1234,8 +895,8 @@ static void uwl_watch_step(void)
 
     if (now - uwl_stat_summary_ms >= UWL_SUMMARY_MS) {
         if (uwl_stat_summary_ms) {
-            say("label: watcher stats: polls=%ld scans=%ld full=%ld copies=%d ok=%d max_poll_gap=%ld ms max_loop=%ld.%03ld ms scan_read=%lu KB",
-                uwl_stat_polls, uwl_stat_scans, uwl_stat_full, uwl_ncopies, uwl_label_ok, uwl_stat_max_gap_ms,
+            say("label: watcher stats: polls=%ld scans=%ld copies=%d ok=%d max_poll_gap=%ld ms max_loop=%ld.%03ld ms scan_read=%lu KB",
+                uwl_stat_polls, uwl_stat_scans, uwl_ncopies, uwl_label_ok, uwl_stat_max_gap_ms,
                 uwl_stat_max_loop_us / 1000, uwl_stat_max_loop_us % 1000, uwl_stat_scan_bytes / 1024);
             say("label: watcher tiers: last_known_hits=%ld aligned_hits=%ld aligned_passes=%ld max_aligned=%ld.%03ld ms page_hits=%ld full_hits=%ld remembered=%d",
                 uwl_stat_last_hits, uwl_stat_aligned, uwl_stat_aligned_passes, uwl_stat_max_aligned_us / 1000,
@@ -1287,8 +948,6 @@ static int __attribute__((unused)) uw_label_unpatch_all(void)
     uwl_walk_map(pid);
     if (!uwl_map_ok) { say("label unpatch: SceShellUI vm_map unreadable"); return 0; }
     uwl_nmatches = 0;
-    uwl_quiet = 0;
-    uwl_stop_on_match = 0;
     const char *tier = "aligned-1m";
     for (int index = 0;; index++) {
         struct uwl_region r;

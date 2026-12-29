@@ -77,7 +77,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.8"
+#define VERSION     "v3.9"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -1195,7 +1195,7 @@ static void backend_tick(void)
     uw_boot_startup = 0;
 }
 
-/* v3.7: the label watcher runs on its own thread (uw_label_start); no server tick. */
+/* v3.7: the label watcher runs on its own thread (uw_label_start). The server tick is backend_tick's (v3.8). */
 
 static void backend_status_extra(char *out, size_t size)
 {
@@ -1205,7 +1205,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=38" : "watch lblv=38") : "off lblv=38");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=39" : "watch lblv=39") : "off lblv=39");
         return;
     }
     snprintf(out, size,
@@ -1225,7 +1225,7 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=38" : "watch lblv=38") : "off lblv=38");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=39" : "watch lblv=39") : "off lblv=39");
 }
 
 static void open_log(void)
@@ -1257,12 +1257,12 @@ int main(void)
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.8 daemon (STATUS lacks lblv=38) is running (STATUS lacks lbl=), ask it to quit
+    /* One at a time. If an older pre-v3.9 daemon (STATUS lacks lblv=39) is running (STATUS lacks lbl=), ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
         int is_v36 = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lblv=38") != NULL);
+                      strstr(uw_hdmi_last()->line, "lblv=39") != NULL);
         if (!is_v36) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);

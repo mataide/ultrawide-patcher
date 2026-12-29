@@ -44,7 +44,7 @@ A mode change takes about 4 s, so a 3 s wait on `SET` would give up on calls tha
     > PING
     < OK PONG proto=1 patch=1 ipmi=1
 
-`patch`: the 2 bytes are in place. `ipmi`: connected to the console's AV service. With `ipmi=0` the
+`patch`: the three patches a SET needs are in place. `ipmi`: connected to the console's AV service. With `ipmi=0` the
 connection is tried again at the next mode change.
 
 ### STATUS
@@ -82,15 +82,16 @@ The modes the daemon knows how to ask for. **It is not a list of what works here
 Returns to the saved mode, or to 1920x1080@59.94 if none was saved or it doesn't come back. If the output is
 not ultrawide, nothing is asked of the console and the answer is `OK` with the current mode.
 
-With PS5 Settings on 1440p, the console may send 3440x1440 (mode 81) by itself. RESTORE then returns to that, or
-leaves it on, and answers `OK mode=81`. So `OK` doesn't always mean 16:9: read `mode`.
+With PS5 Settings on the 1080i option (shown as 3440x1440) and a monitor that offers 21:9, mode 81 is the console's
+own choice. If it was the mode before the first SET, RESTORE returns to it; if nothing was saved and it is on
+screen, it stays on. The answer is then `OK mode=81`. So `OK` doesn't always mean 16:9: read `mode`.
 
 ### QUIT
     > QUIT
     < OK BYE
 
 Restores, answers, and ends the daemon. If the restore failed: `OK BYE restore=failed (ERR ...)`.
-The 2-byte patch **stays** in place; `uw-unpatcher.elf` sends QUIT and then removes it. QUIT is for the
+The patches **stay** in place; `uw-unpatcher.elf` sends QUIT and then removes it. QUIT is for the
 user's tools: other programs may be using the daemon, so a game should send RESTORE.
 
 ## 4. Errors

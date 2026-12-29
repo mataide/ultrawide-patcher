@@ -4,13 +4,13 @@
 
 Native ultrawide HDMI output for the PS5. UW Patcher is a payload that lets the console send real 21:9 and 32:9 modes, such as 3440x1440, to a monitor that supports them.
 
-> **Firmware 13.xx. Only 13.40 has been tested.** See [Firmware support](#firmware-support).
->
-> **Status:** v3.3 has sent 3440x1440 at 59.94 Hz on a real console with firmware 13.40. v3.5 passes its tests on a PC but has not been run on a console yet.
+> **Firmware 13.xx. ** See [Firmware support](#firmware-support).
+
 
 ## What it does
 
-- **1440p in PS5 Settings becomes 3440x1440** at 59.94 Hz, if the monitor offers that mode.
+- **1080i in PS5 Settings becomes 3440x1440** at 59.94 Hz, if the monitor reports 21:9 support. Otherwise the option still sends 1080i. 1440p and the other options stay as they are.
+- **Settings shows the option as "3440x1440"** . The new text appears even if the monitor has no 21:9 support.
 - **Homebrew can ask for an ultrawide mode** through a small service on the console, and go back to the previous mode afterwards.
 
 All changes are in memory. Restarting the console removes them, so load the patcher again after each restart.
@@ -35,8 +35,6 @@ It changes the HDMI signal only. It does not add ultrawide support to games.
 | Other 13.xx | Not tested. It may refuse to run |
 | Anything else | Not supported. It changes nothing |
 
-The patcher was made for the code of firmware 13.40. On another 13.xx it first checks that the parts it depends on are the same. If they are not, it changes nothing and shows a notification.
-
 **On a 13.xx other than 13.40, please [open an issue](https://github.com/mataide/ultrawide-patcher/issues)**, whether it worked or not. Include:
 
 - your firmware version and monitor model
@@ -47,19 +45,19 @@ The patcher was made for the code of firmware 13.40. On another 13.xx it first c
 
 - A jailbroken PS5 on firmware 13.xx, with a payload loader such as [Payload Manager](https://github.com/itsPLK/ps5-payload-manager)
 - An ultrawide monitor connected over HDMI
-- For the 1440p option: **Deep Colour off**, and 1440p already tested once in PS5 Settings
-
+- **Deep Colour off** in PS5 Settings. The earlier 1440p version needed it, and it has not been checked again with the 1080i option
 
 ## Use
 
-1. In PS5 Settings, set the resolution to 2160p or 1080p.
-2. Load UW Patcher. The notification should say:
+1. Load UW Patcher. The notification should say:
 
    ```
-   uw-patcher v3.5: patch=ok ipmi=ok menu1440p=on, 127.0.0.1:9440
+   uw-patcher v3.x: patch=ok ipmi=ok menu1080i=on lbl=ok, 127.0.0.1:9440
    ```
 
-3. Choose 1440p in PS5 Settings, or start a homebrew that asks for an ultrawide mode.
+   `lbl=watch` means the Settings text has not been changed yet: the patcher is still waiting for the Settings app. `lbl=off` is normal on firmware other than 13.40.
+
+2. In PS5 Settings, choose **3440x1440** (shown as **1080i** if the text was not changed), or start a homebrew that asks for an ultrawide mode.
 
 To undo everything without restarting, load **UW Unpatcher**.
 
@@ -68,7 +66,9 @@ To undo everything without restarting, load **UW Unpatcher**.
 | Problem | What to do |
 |---|---|
 | Black screen | Restart the console. Changing the HDMI mode carries this risk. |
-| `menu1440p=skipped` | 1440p was already selected. Switch to 2160p or 1080p and load UW Patcher again. |
+| `menu1080i=skipped` | An older version is still patched in and 1080i is selected. Choose another resolution, or restart the console and load UW Patcher again. |
+| You choose 3440x1440 but get 1080i | The monitor doesn't report 21:9 support. Check its input and HDMI settings, and the cable. |
+| A resolution chosen in Settings has no effect after replacing an older version | Restart the console once. |
 | `firmware 13.xx is not compatible` | Nothing was changed. Please [report it](#firmware-support). |
 | `patch=FAILED` | Check that the firmware is 13.xx, then read `/data/pc5-uw-patcher/summary.txt`. |
 | `ipmi=FAILED` | The patcher can't reach the console's video service, so homebrew can't change modes. Restart the console and try again. |
@@ -127,7 +127,3 @@ SDK=/path/to/ps5-payload-sdk ./build-uw-patcher.sh
 ## License
 
 [GPL-3.0](LICENSE)
-
-## Startup in 1080i (v3.12)
-
-If PS5 Settings is already on the 1080i option (labeled 3440x1440) when the patcher loads, and the monitor reports 21:9 support, the patcher switches the output to 3440x1440 at 59.94 Hz automatically. The menu hook is installed automatically once you choose another resolution.

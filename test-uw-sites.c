@@ -310,6 +310,19 @@ int main(void)
       CHECK(strstr(log, "0x49b384 : cave") && strstr(log, "0x42cac1 : jmp"));
       CHECK(strstr(log, "v_mode=1 (+0x2c30) 1440p_confirmed=3 (+0x2cb0) color_depth=1 (+0x2c38) hdr=0 (+0x2c44)")); }
     fclose(logfile); logfile = NULL;
+    /* v3.11: verify uw_kmem bypasses pthread while disabled (CRT startup/teardown) and locks when enabled. */
+    {
+        unsigned long e0 = uw_kmem_early, c0 = uw_kmem_calls;
+        uw_kmem_disable();
+        CHECK(__wrap_kernel_get_proc(PID) == 0x10000);
+        CHECK(uw_kmem_early == e0 + 1 && uw_kmem_calls == c0);
+        uw_kmem_enable();
+        CHECK(__wrap_kernel_get_proc(PID) == 0x10000);
+        CHECK(uw_kmem_early == e0 + 1 && uw_kmem_calls == c0 + 1);
+        uw_kmem_disable();
+        CHECK(__wrap_kernel_get_proc(PID) == 0x10000);
+        CHECK(uw_kmem_early == e0 + 2 && uw_kmem_calls == c0 + 1);
+    }
     printf("test-uw-sites (patcher): %d checks, %d failed\n", checks, failed);
 #endif
     return failed != 0;

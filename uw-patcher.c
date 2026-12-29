@@ -80,7 +80,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.10"
+#define VERSION     "v3.11"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -1224,7 +1224,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=310" : "watch lblv=310") : "off lblv=310");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=311" : "watch lblv=311") : "off lblv=311");
         return;
     }
     snprintf(out, size,
@@ -1244,20 +1244,40 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=310" : "watch lblv=310") : "off lblv=310");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=311" : "watch lblv=311") : "off lblv=311");
 }
 
-/* v3.10: if the daemon dies from a fatal signal, leave a line in the log that says where. */
+/* v3.10/v3.11: if the daemon dies from a fatal signal, leave a line in the log that says where.
+ * Async-signal-safe: writes directly to uw_log_fd without snprintf, stdio, or any locks. */
 static volatile const char *uw_step = "start";
+static volatile int uw_log_fd = -1;
+static void uw_write_str(int fd, const char *s)
+{
+    size_t len = 0;
+    while (s && s[len]) len++;
+    if (len) { ssize_t w = write(fd, s, len); (void)w; }
+}
+static void uw_write_int(int fd, int v)
+{
+    char buf[16];
+    int i = (int)sizeof(buf);
+    unsigned int u = v < 0 ? (unsigned int)(-(long)v) : (unsigned int)v;
+    if (u == 0) buf[--i] = '0';
+    while (u > 0) { buf[--i] = (char)('0' + (u % 10)); u /= 10; }
+    if (v < 0) buf[--i] = '-';
+    ssize_t w = write(fd, buf + i, sizeof(buf) - (size_t)i);
+    (void)w;
+}
 static void uw_crash_marker(int sig)
 {
-    char buf[160];
-    int n = snprintf(buf, sizeof(buf), "[crash] " TOOL " " VERSION " pid=%d got signal %d during step: %s\n",
-                     getpid(), sig, (const char *)uw_step);
-    if (logfile && n > 0) {
-        ssize_t w = write(fileno(logfile), buf, (size_t)n);
-        (void)w;
-        fsync(fileno(logfile));
+    const int fd = uw_log_fd;
+    if (fd >= 0) {
+        uw_write_str(fd, "[crash] " TOOL " " VERSION " signal=");
+        uw_write_int(fd, sig);
+        uw_write_str(fd, " step=");
+        uw_write_str(fd, (const char *)uw_step);
+        uw_write_str(fd, "\n");
+        fsync(fd);
     }
     signal(sig, SIG_DFL);
     raise(sig);
@@ -1280,6 +1300,7 @@ static void open_log(void)
     mkdir(LOG_DIR, 0777);
     if (!stat(LOG, &status) && status.st_size > 256 * 1024) rename(LOG, LOG ".old");
     logfile = fopen(LOG, "a");
+    uw_log_fd = logfile ? fileno(logfile) : -1;
 }
 
 int main(void)
@@ -1296,21 +1317,31 @@ int main(void)
 
     signal(SIGPIPE, SIG_IGN);
     open_log();
+    /* v3.11: write an ultra-early line before enabling uw_kmem or touching any kernel call,
+     * so even an early failure leaves evidence in uw-patcher.log. */
+    if (uw_log_fd >= 0) {
+        uw_write_str(uw_log_fd, "[early] " TOOL " " VERSION " entered main()\n");
+        fsync(uw_log_fd);
+    }
     uw_install_crash_marker();
+    UW_STEP("kmem_enable");
+    uw_kmem_enable();
     if (!logfile) notify(TOOL ": can't write " LOG);
+    UW_STEP("get_fw_version");
     fw = kernel_get_fw_version();
-    say("---- " TOOL " " VERSION " starting, pid=%d firmware=0x%08x", getpid(), fw);
+    say("---- " TOOL " " VERSION " starting, pid=%d firmware=0x%08x (crt_kmem_early=%lu)",
+        getpid(), fw, uw_kmem_early);
 
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.10 daemon (STATUS lacks lblv=310) is running (STATUS lacks lbl=), ask it to quit
+    /* One at a time. If an older pre-v3.11 daemon (STATUS lacks lblv=311) is running, ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
-        int is_v36 = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lblv=310") != NULL);
-        if (!is_v36) {
+        int is_cur = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
+                      strstr(uw_hdmi_last()->line, "lblv=311") != NULL);
+        if (!is_cur) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);
             for (int i = 0; i < 50 && uw_hdmi_ping() != UW_HDMI_E_UNREACHABLE; i++) usleep(100000);
@@ -1321,6 +1352,8 @@ int main(void)
             notify(!patched ? TOOL ": already running, but the patch is not in place" :
                    menu_hook_in_place() ? TOOL ": already running, 1080i->3440x1440 hook on" : TOOL ": already running, 1080i hook off");
             printf(TOOL " " VERSION ": already running, patch=%d\n", patched);
+            if (logfile) { fclose(logfile); logfile = NULL; uw_log_fd = -1; }
+            uw_kmem_disable();
             return 0;
         }
     }
@@ -1338,9 +1371,6 @@ int main(void)
 
     UW_STEP("apply_patch");
     patched = apply_patch();
-    UW_STEP("label watcher start");
-    if (fw == TESTED_FW) uw_label_start();
-    else say("label: skipped on firmware 0x%08x (NPXS40008 offsets are 0x%08x only)", fw, TESTED_FW);
     uw.ops = &backend;
     UW_STEP("load libSceIpmi/libSceAvSetting");
     load_result = addresses_ok() ? load_libraries() : -1;
@@ -1352,14 +1382,19 @@ int main(void)
     say("  patch         : %s", patched ? "in place (0x43e003 EB 0C, 0x43fcc8 F7, 0x433c5c 02)" : "NOT in place");
     say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x42cac1 jmp)" :
         menu_skipped ? "hook SKIPPED, 1080i is selected: switch to 2160p/1440p/1080p and load uw-patcher again" : "NOT patched");
-    say("  label daemon  : %s (ok=%d, watcher thread)", fw == TESTED_FW ? "active (1080i -> 3440x1440, 1440p untouched)" : "off (fw mismatch)", uwl_label_ok);
+    say("  label daemon  : %s (starts after startup diag)", fw == TESTED_FW ? "ready (1080i -> 3440x1440, 1440p untouched)" : "off (fw mismatch)");
     say("  libSceIpmi    : %s (0x%08x)", ipmi_handle >= 0 ? "loaded" : "NOT loaded", (unsigned)ipmi_handle);
     say("  SceAvSetting  : %s (load 0x%08x, sceAvSettingInit 0x%08x)", uw.ipmi ? "connected" : "NOT connected",
         (unsigned)load_result, (unsigned)init_result);
-    say("  kernel lock   : %lu calls, %lu waited for another thread (v3.10 serializes kernel-memory calls)",
-        uw_kmem_calls, uw_kmem_waits);
+    say("  kernel lock   : %lu calls, %lu waited, %lu crt/early bypassed (v3.11)",
+        uw_kmem_calls, uw_kmem_waits, uw_kmem_early);
     UW_STEP("startup diag");
     backend_diag("startup");
+    /* v3.11: start the label watcher thread only after apply_patch, load_libraries, uw_connect,
+     * and startup status/diag are flushed to disk, so startup runs completely single-threaded. */
+    UW_STEP("label watcher start");
+    if (fw == TESTED_FW) uw_label_start();
+    else say("label: skipped on firmware 0x%08x (NPXS40008 offsets are 0x%08x only)", fw, TESTED_FW);
     UW_STEP("startup notify");
 
     snprintf(text, sizeof(text), TOOL " " VERSION ": patch=%s ipmi=%s menu1080i=%s lbl=%s, 127.0.0.1:%d", patched ? "ok" : "FAILED",

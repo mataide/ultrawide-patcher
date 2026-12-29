@@ -80,7 +80,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.13"
+#define VERSION     "v3.14"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -101,11 +101,20 @@
 
 #define TEXT_MAP_START    0x400000ul
 #define TEXT_MAP_END      0x4a4000ul
+#define RODATA_MAP_START  0x4a4000ul
+#define RODATA_MAP_END    0x4e4000ul
 
 /* AvManager pre-state (read-only, informational). */
 #define AVMGR_VA          0x4e8998ul
 #define AVMGR_DUMP_LEN    0x9000ul
-#define AVMGR_OWNER       0x8348ul
+#define AVMGR_REQ_APPID   0x8340ul   /* VideoRequestManager: owner appId */
+#define AVMGR_REQ_COUNT   0x8344ul   /* VideoRequestManager: stored request count */
+#define AVMGR_OWNER       0x8348ul   /* VideoRequestManager: owner pid (0xffffffff = system) */
+#define AVMGR_REQ_SLOT0   0x834cul   /* VideoRequestManager: 4 request slots, stride 0xb4 */
+#define AVMGR_REQ_SLOT1   0x8400ul
+#define AVMGR_REQ_SLOT2   0x84b4ul
+#define AVMGR_REQ_SLOT3   0x8568ul
+#define AVMGR_REQ_DIRTY   0x861cul
 #define AVMGR_MON_ORIG    0x3720ul   /* monitor-info as reported by the kernel */
 #define AVMGR_MON_USED    0x3b20ul   /* filtered copy mode negotiation reads   */
 #define AVMGR_FLAGS       0x36e0ul
@@ -164,30 +173,33 @@ static const uint8_t SITE3_CTX[SITE3_LEN] = {   /* 0x433c48..0x433c6c, site byte
     0xf8, 0x48, 0x89, 0x0a, 0xc3
 };
 
-/* v3.6: Settings > 1080i (labeled "3440x1440" by uw_label.h) sends 3440x1440@59.94 (mode 81)
+/* v3.14: Settings > 1080i (labeled "3440x1440" by uw_label.h) sends 3440x1440@59.94 (mode 81)
  * when the monitor offers it, leaving 1440p (v_mode=6) completely untouched (native 2560x1440).
  *
- * Site 5, the hook: 0x42cac1 (inside the v_mode==1 jump-table arm at 0x42cab4),
- *   movabs r8, 0xa00000003 (10 bytes) -> jmp 0x49b384; nop5.
- * Site 4, the cave: 50 of the 60 int3 bytes at 0x49b384..0x49b3bf.
+ * Site 5, the hook: jump-table entry jt[1] at 0x4d41b8 (.rodata, 4-byte aligned relative offset
+ *   from 0x4d41b4 used by 0x42c9e2..0x42c9f0): -0xa7700 (0x42cab4) -> -0x38e30 (0x49b384).
+ *   Because 0x42cab4..0x42cad2 is never modified and 0x4d41b8 is an aligned 4-byte write, the
+ *   hook is atomic on x86-64 and safe to install even while v_mode=1 is active.
+ * Site 4, the cave: 49-byte trampoline (+ 1 int3 pad byte = 50 bytes, matching v3.6-v3.12 length)
+ *   inside the 60 int3 bytes at 0x49b384..0x49b3bf:
  *
  *   49b384  test byte [rsi-0x6e], 4      rsi = monitor copy in use (AvManager+0x3b20);
  *                                        -0x6e = 0x3720 + 0x392 - 0x3b20: the offered capabilities
- *   49b38b  jne  49b3a0
- *   49b38d  movabs r8, 0xa00000003       no 21:9: original 1080i (res=0xa, ref=3)
- *   49b397  or   r10, 0x400              original mode 4
- *   49b39e  jmp  49b3b1
- *   49b3a0  movabs r8, 0x1100000003      21:9: res=0x11, ref=3
- *   49b3aa  or   r10, 0x5100             mode 81 (0x51)
- *   49b3b1  jmp  42cad2                  original store and continue */
+ *   49b38b  jne  49b392
+ *   49b38d  jmp  42cab4                  no 21:9: unmodified original 1080i arm
+ *   49b392  movabs r8, 0xffff02ffffff00ff  replayed prefix from 0x42cab4
+ *   49b39c  and  r10, r8                   replayed prefix from 0x42cabe
+ *   49b39f  movabs r8, 0x1100000003      21:9: res=0x11, ref=3
+ *   49b3a9  or   r10, 0x5100             mode 81 (0x51)
+ *   49b3b0  jmp  42cad2                  original store and continue */
 #define CAVE_VA     0x49b374ul
 #define CAVE_WIN    0x5cul                  /* 0x49b374..0x49b3cf */
 #define CAVE_AT     0x49b384ul
 #define CAVE_LEN    50
-#define HOOK_VA     0x42cab1ul
-#define HOOK_WIN    0x31ul                  /* 0x42cab1..0x42cae1 */
-#define HOOK_AT     0x42cac1ul
-#define HOOK_LEN    10
+#define HOOK_VA     0x4d41a8ul
+#define HOOK_WIN    0x30ul                  /* 0x4d41a8..0x4d41d7 (.rodata jump table) */
+#define HOOK_AT     0x4d41b8ul              /* jt[1], 4-byte aligned */
+#define HOOK_LEN    4
 
 /* Legacy v3.3-v3.5 hook at 0x42c41d (1440p): restored automatically if found still in RAM. */
 #define LEGACY_HOOK_AT  0x42c41dul
@@ -196,13 +208,30 @@ static const uint8_t SITE3_CTX[SITE3_LEN] = {   /* 0x433c48..0x433c6c, site byte
 static const uint8_t LEGACY_HOOK_ORIG[LEGACY_HOOK_LEN]    = { 0x48, 0x8d, 0x0d, 0xd4, 0x7f, 0x0a, 0x00 };
 static const uint8_t LEGACY_HOOK_PATCHED[LEGACY_HOOK_LEN] = { 0xe9, 0x62, 0xef, 0x06, 0x00, 0x66, 0x90 };
 
+/* Legacy v3.6-v3.12 10-byte inline hook at 0x42cac1: migrated/unpatched automatically if found. */
+#define LEGACY_1080I_AT  0x42cac1ul
+#define LEGACY_1080I_LEN 10
+static const uint8_t LEGACY_1080I_ORIG[LEGACY_1080I_LEN] = {
+    0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00
+};
+static const uint8_t LEGACY_1080I_PATCHED[LEGACY_1080I_LEN] = {
+    0xe9, 0xbe, 0xe8, 0x06, 0x00, 0x0f, 0x1f, 0x44, 0x00, 0x00
+};
+
 static const uint8_t CAVE_PATCHED[CAVE_LEN] = {
+    0xf6, 0x86, 0x92, 0xff, 0xff, 0xff, 0x04, 0x75, 0x05, 0xe9, 0x22, 0x17, 0xf9, 0xff, 0x49, 0xb8,
+    0xff, 0x00, 0xff, 0xff, 0xff, 0x02, 0xff, 0xff, 0x4d, 0x21, 0xc2, 0x49, 0xb8, 0x03, 0x00, 0x00,
+    0x00, 0x11, 0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x51, 0x00, 0x00, 0xe9, 0x1d, 0x17, 0xf9,
+    0xff, 0xcc,
+};
+/* v3.12 cave (offered check, old 0x42cac1 target). Recognized for live upgrade / unpatch. */
+static const uint8_t CAVE_V312[CAVE_LEN] = {
     0xf6, 0x86, 0x92, 0xff, 0xff, 0xff, 0x04, 0x75, 0x13, 0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a,
     0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x04, 0x00, 0x00, 0xeb, 0x11, 0x49, 0xb8, 0x03, 0x00,
     0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x51, 0x00, 0x00, 0xe9, 0x1c, 0x17,
     0xf9, 0xff,
 };
-/* v3.6-v3.11 cave: it read the in-use copy. Recognized so that an upgrade or an unpatch works without a reboot. */
+/* v3.6-v3.11 cave (in-use check, old 0x42cac1 target). Recognized for live upgrade / unpatch. */
 static const uint8_t CAVE_PREV[CAVE_LEN] = {
     0xf6, 0x86, 0x92, 0x03, 0x00, 0x00, 0x04, 0x75, 0x13, 0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a,
     0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x04, 0x00, 0x00, 0xeb, 0x11, 0x49, 0xb8, 0x03, 0x00,
@@ -217,12 +246,11 @@ static const uint8_t CAVE_CTX[CAVE_WIN] = {     /* site at +0x10, then 10 cc and
     0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
     0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xf0, 0x48, 0x01, 0xd0, 0x72, 0x1c, 0x48, 0x39, 0xc5, 0x73,
 };
-static const uint8_t HOOK_PATCHED[HOOK_LEN] = { 0xe9, 0xbe, 0xe8, 0x06, 0x00, 0x0f, 0x1f, 0x44, 0x00, 0x00 };
-static const uint8_t HOOK_CTX[HOOK_WIN] = {     /* site at +0x10 */
-    0x00, 0xeb, 0x1e, 0x49, 0xb8, 0xff, 0x00, 0xff, 0xff, 0xff, 0x02, 0xff, 0xff, 0x4d, 0x21, 0xc2,
-    0x49, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x49, 0x81, 0xca, 0x00, 0x04, 0x00,
-    0x00, 0x4c, 0x89, 0x52, 0x0c, 0x4c, 0x8b, 0x75, 0xb8, 0x4c, 0x89, 0x41, 0x10, 0x45, 0x85, 0xdb,
-    0x0f,
+static const uint8_t HOOK_PATCHED[HOOK_LEN] = { 0xd0, 0x71, 0xfc, 0xff };
+static const uint8_t HOOK_CTX[HOOK_WIN] = {     /* site at +0x10 (0x4d41b8) */
+    0x5b, 0x85, 0xf5, 0xff, 0x7f, 0x85, 0xf5, 0xff, 0xa9, 0x85, 0xf5, 0xff, 0x3f, 0x88, 0xf5, 0xff,
+    0x00, 0x89, 0xf5, 0xff, 0xe0, 0x88, 0xf5, 0xff, 0x45, 0x89, 0xf5, 0xff, 0xb7, 0x88, 0xf5, 0xff,
+    0xb7, 0x88, 0xf5, 0xff, 0x8b, 0x89, 0xf5, 0xff, 0x0f, 0x8d, 0xf5, 0xff, 0x0f, 0x8d, 0xf5, 0xff,
 };
 
 /* The settings SceSysAvControl works with (AvManager+0x29b0, its field +0x280 and so on). The
@@ -364,7 +392,7 @@ struct mapinfo {
     uint8_t prot, max_prot;
 };
 
-static void walk_map(pid_t pid, struct mapinfo *mi)
+static void walk_map(pid_t pid, unsigned long target_va, struct mapinfo *mi)
 {
     unsigned long vmspace = 0, entry = 0, left = 0, last = 0;
     intptr_t proc = kernel_get_proc(pid);
@@ -384,7 +412,7 @@ static void walk_map(pid_t pid, struct mapinfo *mi)
             break;
         if (start < last || end <= start) break;
         last = end;
-        if (PATCH_SITE >= start && PATCH_SITE < end) {
+        if (target_va >= start && target_va < end) {
             mi->found = 1;
             mi->start = start;
             mi->end = end;
@@ -418,6 +446,29 @@ static void find_target(void)
     }
     free(procs);
 }
+
+#ifndef UNPATCH
+/* 1 if pid is currently in the kernel process table, 0 if dead, -1 if sysctl failed. */
+static int pid_is_alive(pid_t pid)
+{
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    size_t size = 0;
+    uint8_t *procs;
+    int alive = 0;
+    if (pid <= 0) return 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) || !(procs = malloc(size += size / 4)) ||
+        sysctl(mib, 4, procs, &size, NULL, 0))
+        return -1;
+    for (uint8_t *at = procs; at < procs + size;) {
+        struct kinfo_proc *proc = (struct kinfo_proc *)at;
+        if (proc->ki_structsize <= 0) break;
+        at += proc->ki_structsize;
+        if (proc->ki_pid == pid) { alive = 1; break; }
+    }
+    free(procs);
+    return alive;
+}
+#endif
 
 /* Write len bytes at addr with the v2 ladder:
  *   1) kernel_proc_copyin() directly
@@ -552,9 +603,9 @@ static void roll_back(struct site *st, const struct mapinfo *mi)
  * Unpatch: hook, cave, 1, 2, 3: the cave is only wiped once nothing jumps to it. */
 static int apply_patch(void)
 {
-    struct mapinfo mi = { 0 };
+    struct mapinfo mi = { 0 }, mi_ro = { 0 };
     static uint8_t avbuf[AVMGR_DUMP_LEN];
-    int have_av = 0, map_ok = 0;
+    int have_av = 0, map_ok = 0, ro_map_ok = 0, legacy_1080i_live = 0;
     uint32_t owner = 0;
     uint8_t cap_orig = 0, cap_used = 0;
     int wrote_any = 0, overall_pass = 0;
@@ -591,8 +642,10 @@ static int apply_patch(void)
     else        say(TARGET " not found");
 
     if (pid_ok) {
-        walk_map(target_pid, &mi);
+        walk_map(target_pid, PATCH_SITE, &mi);
+        walk_map(target_pid, HOOK_AT, &mi_ro);
         map_ok = mi.found;
+        ro_map_ok = mi_ro.found;
         /* If an older v3.3-v3.5 1440p hook is still in RAM at 0x42c41d, restore it and clear the
          * old 58-byte cave before preflight so upgrading from v3.5 works without a reboot. */
         uint8_t leg[LEGACY_HOOK_LEN];
@@ -606,6 +659,33 @@ static int apply_patch(void)
                 memset(cc, 0xcc, sizeof(cc));
                 (void)write_bytes(CAVE_AT, cc, sizeof(cc), &mi);
             }
+        }
+        /* If an older v3.6-v3.12 10-byte inline hook is still in RAM at 0x42cac1, restore it when
+         * safe (unpatcher always; patcher when v_mode != 1) before migrating to the jt[1] hook. */
+        uint8_t leg1080[LEGACY_1080I_LEN];
+        if (map_ok && mi.start == TEXT_MAP_START && mi.end == TEXT_MAP_END &&
+            !read_mem(target_pid, LEGACY_1080I_AT, leg1080, sizeof(leg1080)) &&
+            !memcmp(leg1080, LEGACY_1080I_PATCHED, sizeof(leg1080))) {
+#ifdef UNPATCH
+            say("legacy v3.6-v3.12 1080i hook found at 0x%lx: restoring original bytes", LEGACY_1080I_AT);
+            if (!write_bytes(LEGACY_1080I_AT, LEGACY_1080I_ORIG, sizeof(LEGACY_1080I_ORIG), &mi))
+                usleep(200000);
+            else
+                legacy_1080i_live = 1;
+#else
+            const int cur_vm = read_v_mode();
+            if (cur_vm >= 0 && cur_vm != V_MODE_1080I) {
+                say("legacy v3.6-v3.12 1080i hook found at 0x%lx (v_mode=%d): migrating to jt[1]", LEGACY_1080I_AT, cur_vm);
+                if (!write_bytes(LEGACY_1080I_AT, LEGACY_1080I_ORIG, sizeof(LEGACY_1080I_ORIG), &mi))
+                    usleep(200000);
+                else
+                    legacy_1080i_live = 1;
+            } else {
+                say("legacy v3.6-v3.12 1080i hook at 0x%lx kept while v_mode=%d (deferred until Settings leaves 1080i)",
+                    LEGACY_1080I_AT, cur_vm);
+                legacy_1080i_live = 1;
+            }
+#endif
         }
         for (int k = 0; k < SITES; k++)
             sites[k].have = !read_mem(target_pid, sites[k].win_va, sites[k].pre, sites[k].win_len);
@@ -622,11 +702,14 @@ static int apply_patch(void)
     int all_ctx = ctx_ok[0];
     for (int k = 1; k < SITES; k++) all_ctx &= ctx_ok[k] = window_ctx_ok(&sites[k]);
 
-    /* map already walked above */
-    int map_match = map_ok && mi.start == TEXT_MAP_START && mi.end == TEXT_MAP_END;
+    /* maps already walked above (.text for sites 0..3, .rodata for site 4 jt[1]) */
+    int map_match = map_ok && mi.start == TEXT_MAP_START && mi.end == TEXT_MAP_END &&
+                    ro_map_ok && mi_ro.start == RODATA_MAP_START && mi_ro.end == RODATA_MAP_END;
     int sites_in_map = map_match;
-    for (int k = 0; k < SITES; k++)
-        if (sites[k].addr < mi.start || sites[k].addr + sites[k].len > mi.end) sites_in_map = 0;
+    for (int k = 0; k < SITES; k++) {
+        const struct mapinfo *m = (k == HOOK) ? &mi_ro : &mi;
+        if (sites[k].addr < m->start || sites[k].addr + sites[k].len > m->end) sites_in_map = 0;
+    }
 
     const unsigned anchors_found = pid_ok ? check_anchors() : 0;
     const int anchors_ok = anchors_found == (1u << ANCHORS) - 1;
@@ -670,7 +753,8 @@ static int apply_patch(void)
         if (!st->have) { states_ok = 0; continue; }
         st->is_orig = !memcmp(st->pre + st->site_off, st->orig, st->len);
         st->is_patched = !memcmp(st->pre + st->site_off, st->patched, st->len);
-        if (k == CAVE && !memcmp(st->pre + st->site_off, CAVE_PREV, CAVE_LEN)) st->is_patched = 1;
+        if (k == CAVE && (!memcmp(st->pre + st->site_off, CAVE_V312, CAVE_LEN) ||
+                          !memcmp(st->pre + st->site_off, CAVE_PREV, CAVE_LEN))) st->is_patched = 1;
         if (!st->is_orig && !st->is_patched) states_ok = 0;
     }
 
@@ -696,10 +780,11 @@ static int apply_patch(void)
         for (int i = 0; i < SITES && !failed; i++) {
             const int k = order[i];
             struct site *st = &sites[k];
+            const struct mapinfo *m = (k == HOOK) ? &mi_ro : &mi;
 #ifdef UNPATCH
             /* Only wipe the cave when nothing jumps to it, and after a thread that was in it left. */
             if (k == CAVE && !st->is_orig) {
-                if (!site_is(&sites[HOOK], sites[HOOK].orig)) {
+                if (!site_is(&sites[HOOK], sites[HOOK].orig) || legacy_1080i_live) {
                     say("  the hook is not back to its original bytes, the cave stays");
                     failed = 1;
                     break;
@@ -707,20 +792,15 @@ static int apply_patch(void)
                 usleep(200000);
             }
             if (k == HOOK && st->is_patched && v_mode == V_MODE_1080I)
-                say("  warning: 1080i/3440x1440 is selected in Settings (v_mode=1) while the hook is removed");
+                say("  note: 1080i/3440x1440 is selected in Settings (v_mode=1); jt[1] restore is 4-byte atomic");
 #else
-            /* The 10-byte hook write is not atomic and 0x42cac1 runs when 1080i (v_mode=1) is selected.
-             * The same holds for replacing a v3.6-v3.11 cave that an existing hook jumps to. */
-            const int old_live_cave = !sites[HOOK].is_orig &&
-                !memcmp(sites[CAVE].pre + sites[CAVE].site_off, CAVE_PREV, CAVE_LEN);
-            if (k >= CAVE && (sites[HOOK].is_orig || old_live_cave)) {
-                const int now = read_v_mode();
-                if (now == V_MODE_1080I || now < 0) {
-                    menu_skipped = 1;
-                    say("  1080i menu hook SKIPPED at 0x%lx: v_mode=%d%s", st->addr, now,
-                        now < 0 ? " can't be read" : " is active. The daemon installs it when Settings leaves 1080i");
-                    break;
-                }
+            /* v3.14: jt[1] at 0x4d41b8 is a 4-byte aligned atomic write and 0x42cab4..0x42cad2 is
+             * untouched, so installing CAVE then HOOK is safe even when v_mode=1. Only defer when a
+             * legacy v3.6-v3.12 10-byte hook at 0x42cac1 is still live on v_mode=1. */
+            if (k >= CAVE && legacy_1080i_live) {
+                menu_skipped = 1;
+                say("  1080i jt[1] migration SKIPPED at 0x%lx: legacy 0x42cac1 hook is live on v_mode=1", st->addr);
+                break;
             }
             if (k == HOOK && !st->is_patched && !site_is(&sites[CAVE], CAVE_PATCHED)) {
                 say("  the cave is not in place, the hook is not written");
@@ -734,16 +814,10 @@ static int apply_patch(void)
             }
             need++;
             wrote_any = 1;
-            if (write_site(st, &mi)) {
+            if (write_site(st, m)) {
                 failed = 1;
 #ifndef UNPATCH
-                if (k == HOOK || (k == CAVE && sites[HOOK].is_orig)) roll_back(st, &mi);
-                else if (k == CAVE && !memcmp(st->pre + st->site_off, CAVE_PREV, CAVE_LEN)) {
-                    int undo = write_bytes(CAVE_AT, CAVE_PREV, CAVE_LEN, &mi) ||
-                               !site_is(st, CAVE_PREV);
-                    say("  site 0x%lx restored to the previous cave: %s", st->addr,
-                        undo ? "FAILED, reboot the PS5" : "ok");
-                }
+                if (k == HOOK || (k == CAVE && sites[HOOK].is_orig)) roll_back(st, m);
 #endif
             }
         }
@@ -764,10 +838,13 @@ static int apply_patch(void)
                 }
             }
             if (read_ok) write_file(OUT "/post-text.bin", post, TEXT_LEN);
-            struct mapinfo mi2;
-            walk_map(target_pid, &mi2);
+            struct mapinfo mi2, mi_ro2;
+            walk_map(target_pid, PATCH_SITE, &mi2);
+            walk_map(target_pid, HOOK_AT, &mi_ro2);
             int map_same = mi2.found && mi2.start == mi.start && mi2.end == mi.end &&
-                           mi2.prot == mi.prot && mi2.max_prot == mi.max_prot;
+                           mi2.prot == mi.prot && mi2.max_prot == mi.max_prot &&
+                           mi_ro2.found && mi_ro2.start == mi_ro.start && mi_ro2.end == mi_ro.end &&
+                           mi_ro2.prot == mi_ro.prot && mi_ro2.max_prot == mi_ro.max_prot;
             if (!read_ok)         verdict = "READBACK_FAILED";
             else if (!all_target) verdict = "VERIFY_SITE_FAILED";
             else if (!others_ok)  verdict = "VERIFY_COLLATERAL_CHANGE";
@@ -972,8 +1049,71 @@ static int backend_init(void)
     return init_result = av_init();
 }
 
+/* Firmware 0x40abc0 / 0x4d1dc0 all-any video request: 0x42adc0 returns 1, so 0x40bb90 recomputes
+ * HDMI from Settings (v_mode -> 0x42c780 -> jt[1]) and then 0x40c555..0x40c589 clears +0x8348 to
+ * 0xffffffff and removes the stored request from +0x8340 via 0x431ac0. */
+static const video_request VIDEO_ALL_ANY = {
+    .encoding = 0xff, .range = 0xff, .colorimetry = 0xff, .depth = 0xff,
+    .refresh = ~0u, .resolution = ~0u, .content = 0xff, .aspect = 0xff,
+    .reserved = { ~0u, ~0u, ~0u, ~0u },
+};
+
+struct owner_state {
+    int ok;
+    uint32_t app_id, req_count, owner, dirty;
+    uint32_t slots[4];
+};
+
+static struct owner_state read_owner_state(void)
+{
+    struct owner_state st;
+    uint8_t raw[0x10];
+    memset(&st, 0, sizeof(st));
+    st.app_id = st.owner = 0xffffffffu;
+    for (int i = 0; i < 4; i++) st.slots[i] = 0xffffffffu;
+    if (!addresses_ok() || target_pid < 0) return st;
+    if (read_mem(target_pid, AVMGR_VA + AVMGR_REQ_APPID, raw, 0x10)) return st;
+    st.app_id = rd32(raw + 0);
+    st.req_count = rd32(raw + 4);
+    st.owner = rd32(raw + 8);
+    st.slots[0] = rd32(raw + 12);
+    static const unsigned long slot_offs[3] = { AVMGR_REQ_SLOT1, AVMGR_REQ_SLOT2, AVMGR_REQ_SLOT3 };
+    for (int i = 0; i < 3; i++) {
+        uint8_t sraw[4];
+        if (!read_mem(target_pid, AVMGR_VA + slot_offs[i], sraw, 4)) st.slots[i + 1] = rd32(sraw);
+    }
+    {
+        uint8_t draw[4];
+        if (!read_mem(target_pid, AVMGR_VA + AVMGR_REQ_DIRTY, draw, 4)) st.dirty = rd32(draw);
+    }
+    st.ok = 1;
+    return st;
+}
+
+static int backend_active(void);
+
 static int backend_change(const struct uw_mode *mode)
 {
+    if (!mode) {
+        /* v3.14: firmware-native system mode recompute (with owner=0xffffffff).
+         * - When owner == our pid: send VIDEO_ALL_ANY so 0x40bb90 recomputes AND clears +0x8348/+0x8340.
+         * - When owner == 0xffffffff: send video=NULL so 0x411070 skips taking ownership and 0x40bb90
+         *   recomputes directly through 0x42c780 -> jt[1]. Fall back once to VIDEO_ALL_ANY if needed. */
+        const struct owner_state os = read_owner_state();
+        const uint32_t self = (uint32_t)getpid();
+        if (os.ok && os.owner == self) {
+            say("recompute: own pid 0x%x holds output -> releasing via all-any video request", self);
+            return av_change(HDMI_PRIMARY, NULL, &VIDEO_ALL_ANY, 0);
+        }
+        say("recompute: requesting system mode recompute (video=NULL, owner=0x%x)", os.ok ? os.owner : 0xffffffffu);
+        int rc = av_change(HDMI_PRIMARY, NULL, NULL, 0);
+        if (rc == 0 && read_v_mode() == V_MODE_1080I && backend_active() != UW_MODE_MENU_UW) {
+            say("recompute: video=NULL returned 0 with active=%d -> retrying with all-any video request",
+                backend_active());
+            rc = av_change(HDMI_PRIMARY, NULL, &VIDEO_ALL_ANY, 0);
+        }
+        return rc;
+    }
     const video_request video = {
         .encoding = 0xff, .range = 0xff, .colorimetry = 0xff, .depth = 0xff,
         .refresh = mode->ref, .resolution = mode->res, .content = 0xff, .aspect = mode->asp,
@@ -1053,13 +1193,13 @@ static int diag_cave_ok, diag_hook_ok;
 static const char *diag_cave_state(void)
 {
     return !diag_cave_ok ? "unreadable" : !memcmp(diag_cave, CAVE_PATCHED, CAVE_LEN) ? "cave" :
-           !memcmp(diag_cave, CAVE_PREV, CAVE_LEN) ? "old-cave" :
+           (!memcmp(diag_cave, CAVE_V312, CAVE_LEN) || !memcmp(diag_cave, CAVE_PREV, CAVE_LEN)) ? "old-cave" :
            !memcmp(diag_cave, CAVE_CTX + (CAVE_AT - CAVE_VA), CAVE_LEN) ? "cc" : "unexpected";
 }
 
 static const char *diag_hook_state(void)
 {
-    return !diag_hook_ok ? "unreadable" : !memcmp(diag_hook, HOOK_PATCHED, HOOK_LEN) ? "jmp" :
+    return !diag_hook_ok ? "unreadable" : !memcmp(diag_hook, HOOK_PATCHED, HOOK_LEN) ? "jt1" :
            !memcmp(diag_hook, HOOK_CTX + (HOOK_AT - HOOK_VA), HOOK_LEN) ? "orig" : "unexpected";
 }
 static uint8_t diag_av[AVMGR_DUMP_LEN];
@@ -1119,7 +1259,7 @@ static void backend_diag(const char *when)
                            diag_site3 == 0x00 ? " (00 original)" : " (unexpected)");
     else say("  site 0x433c5c : can't be read");
     say("  site 0x49b384 : %s", diag_cave_state());
-    say("  site 0x42cac1 : %s", diag_hook_state());
+    say("  site 0x4d41b8 : %s", diag_hook_state());
     if (!diag_av_ok) {
         say("  AvManager     : can't be read");
         return;
@@ -1141,6 +1281,11 @@ static void backend_diag(const char *when)
         rd32(diag_av + AVMGR_CUR_HDMI + 4), rd32(diag_av + AVMGR_CUR_HDMI + 8),
         rd32(diag_av + AVMGR_CUR_HDMI + 0xc), rd32(diag_av + AVMGR_CUR_HDMI + 0x18),
         rd32(diag_av + AVMGR_OWNER));
+    say("  owner  +0x8340: app_id=0x%x req_count=%u owner=0x%x slots=[0x%x,0x%x,0x%x,0x%x] dirty=%u",
+        rd32(diag_av + AVMGR_REQ_APPID), rd32(diag_av + AVMGR_REQ_COUNT), rd32(diag_av + AVMGR_OWNER),
+        rd32(diag_av + AVMGR_REQ_SLOT0), rd32(diag_av + AVMGR_REQ_SLOT1),
+        rd32(diag_av + AVMGR_REQ_SLOT2), rd32(diag_av + AVMGR_REQ_SLOT3),
+        rd32(diag_av + AVMGR_REQ_DIRTY));
 }
 
 /* Compact copy of the same state, appended to the STATUS reply. Kept short: the client's
@@ -1183,17 +1328,12 @@ static int backend_menu_ultrawide(void)
     return monitor_offers_219() == 1;
 }
 
-/* v3.8: the 0x42cac1 hook only acts on new mode requests. If Settings is already on 1080i when uw-patcher
- * starts (after boot, for one), the output stays real 1080i until the user leaves 1080i and comes back.
- * While Settings is on 1080i, the output is not ultrawide and the monitor offers 21:9, ask the AV service
- * for mode 81 through the same path as SET. Runs on the server thread while idle, never beside a client
- * command's worker call. Failures back off (2 s doubling to 30 s). Once mode 81 was applied for this stay
- * on 1080i, it is asked again only if the console went back to real 1080i (mode 4), so a mode a program
- * asked for meanwhile is not fought; a Settings choice other than 1080i is never touched.
- *
- * v3.12: even after mode 81 is applied, Settings still holds v_mode=1 and the console can run the
- * 0x42cac1 branch again (hotplug, renegotiation). The non-atomic 10-byte hook write therefore keeps
- * waiting until Settings leaves 1080i. */
+/* v3.14: the jt[1] jump-table hook at 0x4d41b8 is 4-byte atomic, so it is already in place at
+ * startup even when Settings is on 1080i (v_mode=1). When the output is still real 1080i (mode 4)
+ * and the monitor offers 21:9, ask SceSysAvControl to recompute the system mode (video=NULL, or
+ * all-any if our own pid holds ownership). SceSysAvControl runs 0x40bb90 -> 0x42c780 -> jt[1] and
+ * switches to mode 81 while leaving owner=0xffffffff (identical to selecting 3440x1440 in Settings),
+ * so Settings can freely switch to any other resolution afterwards and back again. */
 #define UW_1080I_MODE 4
 static int uw_boot_applied;
 static int uw_boot_fails;
@@ -1202,6 +1342,9 @@ static int uw_boot_startup = 1;
 static long uw_hook_next_ms;
 static int uw_caps_seen = -2, uw_caps_seen_used = -2;
 static int uw_wait_logged = -1;
+static int uw_seen_vm = -2, uw_seen_active = -2;
+static uint32_t uw_seen_owner = 0xfffffffeu;
+static uint32_t uw_foreign_owner_logged = 0xffffffffu;
 
 static void log_monitor_caps(const char *when, const char *what, int offered, int used)
 {
@@ -1209,187 +1352,30 @@ static void log_monitor_caps(const char *when, const char *what, int offered, in
     say("%s: %s (offered+0x392=%s in_use+0x392=%s)", when, what, cap_text(offered, a), cap_text(used, b));
 }
 
-
-/* v3.13: the startup SET of mode 81 makes this daemon the video owner (AvManager+0x8348).
- * While it owns the output, a later Settings resolution is ignored. When Settings leaves
- * 1080i, ask for the resolution Settings now names, then clear the owner if it is still us.
- * The menu hook is installed once Settings leaves 1080i, so returning to 1080i is the
- * system's own mode 81 with owner 0xffffffff. A client command on port 9440 clears
- * uw_boot_holds, so that request is not handed back. */
-#define AVMGR_OWNER_PID 0x8348ul
-static int uw_boot_holds;
-static int uw_seen_vm = -2, uw_seen_active = -2;
-static uint32_t uw_seen_owner = 0xfffffffeu;
-static int uw_handback_tries;
-static long uw_handback_next_ms;
-
-static int pid_alive(uint32_t pid);
-
-static uint32_t read_owner(void)
+static void log_owner_line(const char *when, int vm, int active, const struct owner_state *os)
 {
-    uint8_t raw[4];
-    if (!addresses_ok() || target_pid < 0 || read_mem(target_pid, AVMGR_VA + AVMGR_OWNER_PID, raw, sizeof(raw)))
-        return 0xfffffffeu;
-    return rd32(raw);
-}
-
-static void log_output_change(void)
-{
-    const int vm = read_v_mode();
-    const int active = backend_active();
-    const uint32_t owner = read_owner();
-    if (vm == uw_seen_vm && active == uw_seen_active && owner == uw_seen_owner) return;
-    uw_seen_vm = vm;
-    uw_seen_active = active;
-    uw_seen_owner = owner;
-    say("state: v_mode=%d active=%d owner=0x%x holds=%d hook=%s",
-        vm, active, owner, uw_boot_holds, menu_hook_in_place() ? "in place" : "not in place");
-}
-
-static const struct uw_mode *mode_for_v_mode(int vm)
-{
-    switch (vm) {
-    case 0: return uw_mode_by_id(8);    /* 1080p */
-    case 2: return uw_mode_by_id(2);    /* 720p */
-    case 4: case 5: case 19: return uw_mode_by_id(47); /* 2160p / automatic */
-    case 6: return uw_mode_by_id(67);   /* 1440p */
-    default: return NULL;
-    }
-}
-
-static int release_owner_if_self(const char *why)
-{
-    const uint32_t me = (uint32_t)getpid();
-    const uint32_t before = read_owner();
-    if (before == 0xffffffffu) {
-        say("%s: owner already 0xffffffff, nothing to release", why);
-        return 1;
-    }
-    if (before != me) {
-        const int alive = pid_alive(before);
-        if (alive != 0) {
-            say("%s: owner=0x%x is not this daemon (pid=%u) and %s: left unchanged", why, before, me,
-                alive == 1 ? "is still running" : "could not be checked");
-            return 0;
-        }
-        say("%s: owner=0x%x is a process that is gone, releasing it", why, before);
-    }
-    const uint32_t none = 0xffffffffu;
-    int wr = kernel_proc_copyin(target_pid, &none, (intptr_t)(AVMGR_VA + AVMGR_OWNER_PID), sizeof(none));
-    if (wr) wr = mdbg_copyin(target_pid, &none, (intptr_t)(AVMGR_VA + AVMGR_OWNER_PID), sizeof(none));
-    const uint32_t after = read_owner();
-    say("%s: released owner 0x%x -> 0x%x (write rc=%d)", why, before, after, wr);
-    log_output_change();
-    return after == 0xffffffffu;
-}
-
-static void hand_back_if_left_1080i(int vm)
-{
-    if (!uw_boot_holds) return;
-    if (uw_now() < uw_handback_next_ms) return;
-    const uint32_t owner = read_owner();
-    const uint32_t me = (uint32_t)getpid();
-    say("watch: Settings left 1080i (v_mode=%d) while the startup mode 81 is held (active=%d owner=0x%x)",
-        vm, backend_active(), owner);
-    if (owner != me && owner != 0xffffffffu && pid_alive(owner) != 0) {
-        say("watch: output owner=0x%x is another live process, not handing back", owner);
-        uw_boot_holds = 0;
-        return;
-    }
-    const struct uw_mode *want = mode_for_v_mode(vm);
-    if (want && backend_active() != want->id) {
-        char out[160] = { 0 };
-        say("watch: applying Settings mode %d (%dx%d) before releasing owner", want->id, want->w, want->h);
-        uw_set(want, uw_now() + UW_CALL_MS, out, sizeof(out) - 1);
-        uw_look();
-        say("watch: Settings mode result (%s, active=%d)", out, uw.active);
-    } else if (!want) {
-        say("watch: v_mode=%d has no mapped mode, releasing owner without a new request", vm);
-    }
-    if (release_owner_if_self("watch")) {
-        uw_boot_holds = 0;
-        uw_handback_tries = 0;
-        uw.ultrawide = 0;
-        uw.prev = -1;
-        say("watch: handed output back to Settings (owner=0x%x active=%d v_mode=%d hook=%s)",
-            read_owner(), backend_active(), vm, menu_hook_in_place() ? "in place" : "not in place");
-    } else {
-        uw_handback_tries++;
-        uw_handback_next_ms = uw_now() + 2000;
-        say("watch: owner release failed, retry in 2000 ms");
-    }
-}
-
-
-static int pid_alive(uint32_t pid)
-{
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
-    size_t size = 0;
-    uint8_t *procs;
-    int alive = 0;
-    if (pid == 0 || pid == 0xffffffffu || pid == 0xfffffffeu) return 1;
-    if (sysctl(mib, 4, NULL, &size, NULL, 0) || !(procs = malloc(size += size / 4)) ||
-        sysctl(mib, 4, procs, &size, NULL, 0))
-        return -1;
-    for (uint8_t *at = procs; at < procs + size;) {
-        struct kinfo_proc *proc = (struct kinfo_proc *)at;
-        if (proc->ki_structsize <= 0) break;
-        at += proc->ki_structsize;
-        if ((uint32_t)proc->ki_pid == pid) { alive = 1; break; }
-    }
-    free(procs);
-    return alive;
-}
-
-/* A previous uw-patcher that owned mode 81 and then exited can leave its pid in
- * AvManager+0x8348. Adopt that hold so leaving 1080i can hand the output back. */
-static uint32_t uw_owner_noted = 0xfffffffeu;
-static void adopt_orphaned_hold(void)
-{
-    const uint32_t owner = read_owner();
-    const uint32_t me = (uint32_t)getpid();
-    if (uw_boot_holds || owner == 0xffffffffu || owner == 0xfffffffeu || owner == me) return;
-    if (backend_active() != UW_MODE_MENU_UW) {
-        if (pid_alive(owner) == 0) {
-            say("startup: owner=0x%x is gone and output is mode %d: clearing the stale owner", owner, backend_active());
-            (void)release_owner_if_self("startup");
-        }
-        return;
-    }
-    const int alive = pid_alive(owner);
-    if (alive == 0) {
-        uw_boot_holds = 1;
-        uw_boot_applied = 1;
-        say("startup: owner=0x%x is gone and output is mode 81 with Settings on 1080i: treating it as the startup hold", owner);
-    } else if (alive == 1 && uw_owner_noted != owner) {
-        uw_owner_noted = owner;
-        say("startup: owner=0x%x is another live process: not taking its output", owner);
-    }
+    if (os->ok)
+        say("%s: v_mode=%d active=%d owner=0x%x req_count=%u app_id=0x%x slots=[0x%x,0x%x,0x%x,0x%x] dirty=%u",
+            when, vm, active, os->owner, os->req_count, os->app_id,
+            os->slots[0], os->slots[1], os->slots[2], os->slots[3], os->dirty);
+    else
+        say("%s: v_mode=%d active=%d owner=unreadable", when, vm, active);
 }
 
 static void backend_tick(void)
 {
-    adopt_orphaned_hold();
-    if (uw_client_command) {
-        uw_client_command = 0;
-        if (uw_boot_holds)
-            say("watch: a client command on port 9440 owns the output now, startup hold no longer tracked");
-        uw_boot_holds = 0;
-        uw_boot_applied = 1; /* do not put mode 81 back over an explicit client request */
-    }
-
-    /* The hook skipped at startup can be written once Settings leaves 1080i. */
+    /* Only deferred when upgrading live from an older v3.6-v3.12 0x42cac1 hook while v_mode=1. */
     if (menu_skipped && !menu_hook_in_place()) {
         const int vm = read_v_mode();
         if (vm >= 0 && vm != V_MODE_1080I && uw_now() >= uw_hook_next_ms) {
-            say("1080i menu hook was skipped at startup and Settings is now v_mode=%d: installing it", vm);
+            say("legacy 0x42cac1 hook migration deferred at startup; Settings is now v_mode=%d: migrating to jt[1]", vm);
             (void)apply_patch();
             const int done = menu_hook_in_place();
             if (!done) {
                 menu_skipped = 1;       /* try again later: apply_patch clears it before its checks */
                 uw_hook_next_ms = uw_now() + 2000;
             } else uw_hook_next_ms = 0;
-            say("  1080i menu : %s", done ? "sends 3440x1440" : "still not patched");
+            say("  1080i menu : %s", done ? "sends 3440x1440 (jt[1])" : "still not migrated");
         }
     }
     if (fw != TESTED_FW || uw_busy()) return;
@@ -1403,27 +1389,40 @@ static void backend_tick(void)
         }
     }
     const int vm = read_v_mode();
-    log_output_change();
+    const int active = backend_active();
+    const struct owner_state os = read_owner_state();
+    const uint32_t owner = os.ok ? os.owner : 0xffffffffu;
+    if (vm != uw_seen_vm || active != uw_seen_active || (os.ok && owner != uw_seen_owner)) {
+        uw_seen_vm = vm;
+        uw_seen_active = active;
+        if (os.ok) uw_seen_owner = owner;
+        log_owner_line(uw_boot_startup ? "startup state" : "watch state", vm, active, &os);
+    }
+    if (owner == 0xffffffffu) uw_foreign_owner_logged = 0xffffffffu;
     if (vm != V_MODE_1080I) {
-        if (vm >= 0) hand_back_if_left_1080i(vm);
         if (vm >= 0) { uw_boot_applied = 0; uw_boot_fails = 0; uw_boot_next_ms = 0; }
         uw_boot_startup = 0;
         uw_wait_logged = -1;
         return;
     }
-    const int active = backend_active();
-    if (active < 0 || active == UW_MODE_MENU_UW || uw_is_ultrawide(active)) {
-        if (active < 0 && uw_wait_logged != 1) {
+    const uint32_t self = (uint32_t)getpid();
+    const int self_owned = os.ok && owner == self;
+    if (active < 0) {
+        if (uw_wait_logged != 1) {
             int used;
             const int offered = monitor_caps(&used);
             log_monitor_caps(uw_boot_startup ? "startup" : "watch", "Settings is on 1080i, output mode unreadable: waiting", offered, used);
             uw_wait_logged = 1;
         }
+        uw_boot_startup = 0;
+        return;
+    }
+    if ((active == UW_MODE_MENU_UW || uw_is_ultrawide(active)) && !self_owned) {
         if (active == UW_MODE_MENU_UW) uw_boot_applied = 1;
         uw_boot_startup = 0;
         return;
     }
-    if (uw_boot_applied && active != UW_1080I_MODE) return;
+    if (uw_boot_applied && active != UW_1080I_MODE && !self_owned) return;
     int used;
     const int offered = monitor_caps(&used);
     char a[8], b[8];
@@ -1438,44 +1437,66 @@ static void backend_tick(void)
         }
         return;
     }
-    if (backend_patch_check() != 1) {
+    if (backend_patch_check() != 1 || !menu_hook_in_place()) {
         if (uw_wait_logged != 3) {
-            log_monitor_caps(uw_boot_startup ? "startup" : "watch", "Settings is on 1080i, but the SET patches are not in place: waiting", offered, used);
+            log_monitor_caps(uw_boot_startup ? "startup" : "watch",
+                             "Settings is on 1080i, waiting for patches and jt[1] menu hook", offered, used);
             uw_wait_logged = 3;
         }
+        return;
+    }
+    if (os.ok && owner != 0xffffffffu && !self_owned) {
+        if (uw_foreign_owner_logged != owner) {
+            const int alive = pid_is_alive((pid_t)owner);
+            uw_foreign_owner_logged = owner;
+            say("%s: HDMI output is owned by pid=0x%x (%s); req_count=%u slots=[0x%x,0x%x,0x%x,0x%x] -- %s",
+                uw_boot_startup ? "startup" : "watch", owner,
+                alive == 1 ? "running" : alive == 0 ? "dead/stale" : "status unknown",
+                os.req_count, os.slots[0], os.slots[1], os.slots[2], os.slots[3],
+                alive == 0 ? "left over from an earlier daemon (e.g. v3.12); reboot PS5 once to clear it"
+                           : "leaving output to the active owner");
+        }
+        uw_boot_startup = 0;
         return;
     }
     uw_wait_logged = -1;
     const long now = uw_now();
     if (now < uw_boot_next_ms) return;
-    say("%s: Settings is on 1080i -> applying mode 81 (3440x1440@59.94) (active=%d, offered+0x392=%s in_use+0x392=%s, menu hook %s)",
-        uw_boot_startup ? "startup" : "watch", active, cap_text(offered, a), cap_text(used, b),
-        menu_hook_in_place() ? "in place" : "not in place");
-    char out[160] = { 0 };
-    uw_client_command = 0;
-    uw_set(uw_mode_by_id(UW_MODE_MENU_UW), uw_now() + UW_CALL_MS, out, sizeof(out) - 1);
-    uw_look();
+    const char *phase = uw_boot_startup ? "startup" : "watch";
+    say("%s: Settings is on 1080i -> recomputing system mode via jt[1] (active=%d, owner=0x%x, offered+0x392=%s in_use+0x392=%s)",
+        phase, active, owner, cap_text(offered, a), cap_text(used, b));
+    const long begun = uw_now();
+    const long deadline = begun + UW_CALL_MS;
+    int rc = -1, ok = 0;
+    if (uw_connect(deadline)) {
+        ok = uw_run(UW_JOB_CHANGE, NULL, NULL, deadline, &rc);
+        uw_look();
+    }
+    const struct owner_state after_os = read_owner_state();
+    const int after_active = backend_active();
+    const int after_vm = read_v_mode();
     {
         const int after = monitor_caps(&used);
-        log_monitor_caps(uw_boot_startup ? "startup" : "watch", uw.active == UW_MODE_MENU_UW
-                         ? "after SET mode 81: output is mode 81" : "after SET mode 81: output is not mode 81",
+        log_monitor_caps(phase, after_active == UW_MODE_MENU_UW
+                         ? "after recompute: output is mode 81" : "after recompute: output is not mode 81",
                          after, used);
     }
-    if (uw.active == UW_MODE_MENU_UW) {
-        uw.prev = UW_MODE_MENU_UW; /* Settings 1080i wants mode 81: RESTORE/QUIT go back to it */
+    log_owner_line("after recompute", after_vm, after_active, &after_os);
+    uw_seen_vm = after_vm;
+    uw_seen_active = after_active;
+    if (after_os.ok) uw_seen_owner = after_os.owner;
+    if (ok && rc == 0 && after_active == UW_MODE_MENU_UW && (!after_os.ok || after_os.owner == 0xffffffffu)) {
         uw_boot_applied = 1;
-        uw_boot_holds = 1;
         uw_boot_fails = 0;
-        say("%s: mode 81 applied (%s)", uw_boot_startup ? "startup" : "watch", out);
-        log_output_change();
-        if (menu_skipped) say("  1080i menu : Settings is still v_mode=1; hook stays deferred until Settings leaves 1080i");
+        say("%s: system mode recomputed to 81 in %ld ms (owner=0x%x)", phase, uw_now() - begun,
+            after_os.ok ? after_os.owner : 0xffffffffu);
     } else {
         long backoff = 2000L << (uw_boot_fails > 4 ? 4 : uw_boot_fails);
         if (backoff > 30000) backoff = 30000;
         uw_boot_fails++;
         uw_boot_next_ms = uw_now() + backoff;
-        say("%s: mode 81 not applied (%s, active=%d); next try in %ld ms", uw_boot_startup ? "startup" : "watch",
-            out, uw.active, backoff);
+        say("%s: recompute did not reach mode 81 with owner=0xffffffff (ok=%d rc=0x%x active=%d owner=0x%x); next try in %ld ms",
+            phase, ok, (unsigned)rc, after_active, after_os.ok ? after_os.owner : 0xffffffffu, backoff);
     }
     uw_boot_startup = 0;
 }
@@ -1490,7 +1511,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=313" : "watch lblv=313") : "off lblv=313");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=314" : "watch lblv=314") : "off lblv=314");
         return;
     }
     snprintf(out, size,
@@ -1510,7 +1531,7 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=313" : "watch lblv=313") : "off lblv=313");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=314" : "watch lblv=314") : "off lblv=314");
 }
 
 /* v3.10/v3.11: if the daemon dies from a fatal signal, leave a line in the log that says where.
@@ -1601,12 +1622,12 @@ int main(void)
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.13 daemon (STATUS lacks lblv=313) is running, ask it to quit
+    /* One at a time. If an older pre-v3.14 daemon (STATUS lacks lblv=314) is running, ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
         int is_cur = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lblv=313") != NULL);
+                      strstr(uw_hdmi_last()->line, "lblv=314") != NULL);
         if (!is_cur) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);
@@ -1646,7 +1667,7 @@ int main(void)
     say(TOOL " " VERSION " status");
     say("  firmware      : 0x%08x%s", fw, fw == TESTED_FW ? "" : addresses_ok() ? " (not tested, same code as 0x13400002)" : " (other code than 0x13400002: no mode can be changed)");
     say("  patch         : %s", patched ? "in place (0x43e003 EB 0C, 0x43fcc8 F7, 0x433c5c 02)" : "NOT in place");
-    say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x42cac1 jmp)" :
+    say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440 (0x49b384 cave, 0x4d41b8 jt[1])" :
         menu_skipped ? "hook SKIPPED, 1080i is selected: installed automatically when Settings leaves 1080i" : "NOT patched");
     say("  label daemon  : %s (starts after startup diag)", fw == TESTED_FW ? "ready (1080i -> 3440x1440, 1440p untouched)" : "off (fw mismatch)");
     say("  libSceIpmi    : %s (0x%08x)", ipmi_handle >= 0 ? "loaded" : "NOT loaded", (unsigned)ipmi_handle);
@@ -1676,11 +1697,6 @@ int main(void)
         fw == TESTED_FW ? "running" : "off");
     UW_STEP("server loop");
     result = uw_server(&backend);
-    if (!result) {
-        const int vm = read_v_mode();
-        say("quit: v_mode=%d active=%d owner=0x%x, releasing this daemon's output if it still owns it", vm, backend_active(), read_owner());
-        (void)release_owner_if_self("quit");
-    }
     say("ending: %s", result ? "the port is taken" : "asked to quit");
     if (result) notify(TOOL ": port 9440 is taken by another program");
     if (logfile) fclose(logfile);

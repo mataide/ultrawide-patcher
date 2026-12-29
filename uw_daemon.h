@@ -96,8 +96,6 @@ static struct {
     } job;
 } uw = { .active = -1, .prev = -1, .job = { .finished = 1 } };
 
-static int uw_client_command; /* v3.13: set by SET/RESTORE/QUIT from port 9440, cleared by the tick */
-
 static long uw_now(void)
 {
     struct timespec now;
@@ -431,14 +429,12 @@ static void uw_command(const char *line, char *out, size_t size)
                                  uw_parse_hz(word[3]) == uw_modes[i].hz100)
                 mode = &uw_modes[i];
         }
-        if (mode) { uw_client_command = 1; uw_set(mode, deadline, out, size); }
+        if (mode) uw_set(mode, deadline, out, size);
         else uw_reply(out, size, "ERR rc=0x%x reason=unsupported_mode", UW_NOT_ASKED);
     } else if (words == 1 && !strcmp(word[0], "RESTORE")) {
-        uw_client_command = 1;
         (void)uw_restore(deadline, out, size);
     } else if (words == 1 && !strcmp(word[0], "QUIT")) {
         char restored[128];
-        uw_client_command = 1;
         if (uw_restore(deadline, restored, sizeof(restored)))
             uw_reply(out, size, "OK BYE restore=failed (%s)", restored);
         else

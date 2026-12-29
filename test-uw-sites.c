@@ -15,10 +15,11 @@ static int checks, failed;
 /* ---- the pretend console ---- */
 #define PID 77
 #define AV_SIZE 0x9000ul
-static uint8_t text_mem[0xa4000], before[0xa4000], av_mem[AV_SIZE];
+static uint8_t text_mem[0xa4000], before[0xa4000], rodata_mem[0x40000], before_ro[0x40000], av_mem[AV_SIZE];
 static uint32_t firmware = TESTED_FW;
 static int process_there = 1, av_there = 1;
-static unsigned long map_end = TEXT_MAP_END;
+static pid_t extra_alive_pid = -1;
+static unsigned long map_end = TEXT_MAP_END, ro_map_end = RODATA_MAP_END;
 static unsigned long writes[64];
 static int write_count, unsafe;
 static unsigned long bad_write_at;      /* a write here fails half way */
@@ -34,6 +35,7 @@ unsigned long KERNEL_OFFSET_VMSPACE_P_ROOT = 0x1d0;
 static uint8_t *real(unsigned long at, size_t len)
 {
     if (at >= TEXT_MAP_START && at + len <= TEXT_MAP_END) return text_mem + (at - TEXT_MAP_START);
+    if (at >= RODATA_MAP_START && at + len <= RODATA_MAP_END) return rodata_mem + (at - RODATA_MAP_START);
     if (av_there && at >= AVMGR_VA && at + len <= AVMGR_VA + AV_SIZE) return av_mem + (at - AVMGR_VA);
     return NULL;
 }
@@ -41,7 +43,10 @@ static void set_av(unsigned long at, uint32_t value) { memcpy(av_mem + at, &valu
 /* What must hold at every moment: a hook that jumps has its whole cave. */
 static void look_safe(void)
 {
-    if (!memcmp(real(HOOK_AT, HOOK_LEN), HOOK_PATCHED, 5) && memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN) &&
+    if (!memcmp(real(HOOK_AT, HOOK_LEN), HOOK_PATCHED, HOOK_LEN) &&
+        memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN)) unsafe++;
+    if (!memcmp(real(LEGACY_1080I_AT, 5), LEGACY_1080I_PATCHED, 5) &&
+        memcmp(real(CAVE_AT, CAVE_LEN), CAVE_V312, CAVE_LEN) &&
         memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PREV, CAVE_LEN)) unsafe++;
 }
 uint32_t kernel_get_fw_version(void) { return firmware; }
@@ -55,11 +60,18 @@ int kernel_copyout(intptr_t from, void *to, size_t len)
     switch (from) {
     case 0x10200: value = 0x20000; break;           /* proc -> vmspace */
     case 0x201d0: value = 0x30000; break;           /* vmspace -> root entry */
+    case 0x30008: value = 0x30100; break;           /* next -> rodata entry */
     case 0x30010: value = 0; break;                 /* left */
     case 0x30020: value = TEXT_MAP_START; break;
     case 0x30028: value = map_end; break;
     case 0x30064: value = 4; break;
     case 0x30065: value = 0; break;
+    case 0x30108: value = 0; break;                 /* rodata next */
+    case 0x30110: value = 0; break;                 /* rodata left */
+    case 0x30120: value = RODATA_MAP_START; break;
+    case 0x30128: value = ro_map_end; break;
+    case 0x30164: value = 1; break;
+    case 0x30165: value = 0; break;
     default: return -1;
     }
     memcpy(to, &value, len);
@@ -95,14 +107,17 @@ int mdbg_copyin(pid_t pid, const void *from, intptr_t to, size_t len) { (void)pi
 int sysctl(const int *name, unsigned count, void *out, size_t *size, const void *in, size_t in_size)
 {
     const struct kinfo_proc one = { sizeof(one), PID, TARGET };
-    const struct kinfo_proc live = { sizeof(live), 1, "init" };
     (void)name; (void)count; (void)in; (void)in_size;
     if (!out) { *size = 8 * sizeof(one); return 0; }
     memset(out, 0, *size);
-    *size = 0;
-    if (process_there) { memcpy(out, &one, sizeof(one)); *size = sizeof(one); }
-    memcpy((uint8_t *)out + *size, &live, sizeof(live));
-    *size += sizeof(live);
+    size_t used = 0;
+    if (process_there) { memcpy(out, &one, sizeof(one)); used += sizeof(one); }
+    if (extra_alive_pid > 0 && used + sizeof(one) <= *size) {
+        const struct kinfo_proc two = { sizeof(two), extra_alive_pid, "OtherApp" };
+        memcpy((uint8_t *)out + used, &two, sizeof(two));
+        used += sizeof(two);
+    }
+    *size = used;
     return 0;
 }
 int sceKernelSendNotificationRequest(int a, notify_t *request, size_t size, int b)
@@ -121,19 +136,29 @@ static void put(unsigned long at, const void *bytes, size_t len) { memcpy(real(a
 static void fresh(void)
 {
     memset(text_mem, 0x90, sizeof(text_mem));
+    memset(rodata_mem, 0x90, sizeof(rodata_mem));
     for (size_t i = 0; i < sizeof(REAL_ANCHORS) / sizeof(REAL_ANCHORS[0]); i++)
         put(REAL_ANCHORS[i].at, REAL_ANCHORS[i].bytes, REAL_ANCHORS[i].len);
     put(0x43dff0, REAL_1, sizeof(REAL_1));
     put(0x43fcb0, REAL_2, sizeof(REAL_2));
     put(0x433c48, REAL_3, sizeof(REAL_3));
     put(0x49b374, REAL_CAVE, sizeof(REAL_CAVE));
+    put(0x42cab1, REAL_LEGACY_1080I, sizeof(REAL_LEGACY_1080I));
     put(HOOK_VA, REAL_HOOK, sizeof(REAL_HOOK));
     memset(av_mem, 0, sizeof(av_mem));
     set_av(AVMGR_V_MODE, 4);
     set_av(AVMGR_1440P_CONFIRMED, 1);
+    set_av(AVMGR_OWNER, 0xffffffffu);
+    set_av(AVMGR_REQ_APPID, 0xffffffffu);
+    set_av(AVMGR_REQ_SLOT0, 0xffffffffu);
+    set_av(AVMGR_REQ_SLOT1, 0xffffffffu);
+    set_av(AVMGR_REQ_SLOT2, 0xffffffffu);
+    set_av(AVMGR_REQ_SLOT3, 0xffffffffu);
     firmware = TESTED_FW;
     process_there = av_there = 1;
+    extra_alive_pid = -1;
     map_end = TEXT_MAP_END;
+    ro_map_end = RODATA_MAP_END;
     bad_write_at = bad_write_once = 0;
     bad_write_says_ok = 0;
     v_mode_after_cave = -1;
@@ -143,14 +168,14 @@ static void fresh(void)
 }
 static void core(void) { put(0x43e003, "\xeb\x0c", 2); put(0x43fcc8, "\xf7", 1); put(0x433c5c, "\x02", 1); }
 static void menu(void) { put(CAVE_AT, CAVE_PATCHED, CAVE_LEN); put(HOOK_AT, HOOK_PATCHED, HOOK_LEN); }
-static int run(void) { write_count = 0; memcpy(before, text_mem, sizeof(before)); return apply_patch(); }
-static int untouched(void) { return !write_count && !memcmp(before, text_mem, sizeof(before)); }
+static int run(void) { write_count = 0; memcpy(before, text_mem, sizeof(before)); memcpy(before_ro, rodata_mem, sizeof(before_ro)); return apply_patch(); }
+static int untouched(void) { return !write_count && !memcmp(before, text_mem, sizeof(before)) && !memcmp(before_ro, rodata_mem, sizeof(before_ro)); }
 static int wrote(int count, const unsigned long *list) { return write_count == count && !memcmp(writes, list, (size_t)count * sizeof(*list)); }
 #define WROTE(...) wrote((int)(sizeof((const unsigned long[]){ __VA_ARGS__ }) / sizeof(long)), (const unsigned long[]){ __VA_ARGS__ })
-static uint8_t want[0xa4000];
-__attribute__((unused)) static void expect_original(void) { fresh(); memcpy(want, text_mem, sizeof(want)); }
-__attribute__((unused)) static void expect_patched(void) { fresh(); core(); menu(); memcpy(want, text_mem, sizeof(want)); }
-static int as_wanted(void) { return !memcmp(want, text_mem, sizeof(want)); }
+static uint8_t want[0xa4000], want_ro[0x40000];
+__attribute__((unused)) static void expect_original(void) { fresh(); memcpy(want, text_mem, sizeof(want)); memcpy(want_ro, rodata_mem, sizeof(want_ro)); }
+__attribute__((unused)) static void expect_patched(void) { fresh(); core(); menu(); memcpy(want, text_mem, sizeof(want)); memcpy(want_ro, rodata_mem, sizeof(want_ro)); }
+static int as_wanted(void) { return !memcmp(want, text_mem, sizeof(want)) && !memcmp(want_ro, rodata_mem, sizeof(want_ro)); }
 
 /* Any surrounding byte that is not the known one stops the tool before it writes. */
 static void refusals(void (*state)(void))
@@ -158,7 +183,7 @@ static void refusals(void (*state)(void))
     static const struct { unsigned long from, to; } around[] = {
         { 0x43dff8, 0x43e003 }, { 0x43e005, 0x43e011 }, { 0x43fcb0, 0x43fcc8 }, { 0x43fcc9, 0x43fcd5 },
         { 0x433c48, 0x433c5c }, { 0x433c5d, 0x433c6d }, { 0x49b374, 0x49b384 }, { 0x49b3b6, 0x49b3d0 },
-        { 0x42cab1, 0x42cac1 }, { 0x42cacb, 0x42cae2 },
+        { 0x4d41a8, 0x4d41b8 }, { 0x4d41bc, 0x4d41d8 },
     };
     int refused = 0, tried = 0;
     for (size_t i = 0; i < sizeof(around) / sizeof(around[0]); i++)
@@ -168,7 +193,7 @@ static void refusals(void (*state)(void))
             tried++;
             refused += !run() && untouched();
         }
-    CHECK(tried == 176 && refused == tried);
+    CHECK(tried == 181 && refused == tried);
     /* A changed byte inside a site is neither original nor patched. */
     static const struct { unsigned long at; int len; } sites[] = { { 0x43e003, 2 }, { 0x43fcc8, 1 }, { 0x433c5c, 1 }, { CAVE_AT, CAVE_LEN }, { HOOK_AT, HOOK_LEN } };
     refused = tried = 0;
@@ -179,11 +204,12 @@ static void refusals(void (*state)(void))
             tried++;
             refused += !run() && untouched();
         }
-    CHECK(tried == 64 && refused == tried);
+    CHECK(tried == 58 && refused == tried);
     fresh(); state(); firmware = 0x12000000; CHECK(!run() && untouched());
     fresh(); state(); process_there = 0; CHECK(!run() && untouched());
     fresh(); state(); av_there = 0; CHECK(!run() && untouched());
     fresh(); state(); map_end = 0x4a0000; CHECK(!run() && untouched());
+    fresh(); state(); ro_map_end = 0x4e0000; CHECK(!run() && untouched());
 }
 static void nothing(void) { }
 static void all_five(void) { core(); menu(); }
@@ -235,19 +261,22 @@ int main(void)
 #ifdef UNPATCH
     expect_original();
     fresh(); all_five();
-    CHECK(run() && WROTE(0x42cac1, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
+    CHECK(run() && WROTE(0x4d41b8, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
     CHECK(run() && untouched());                                        /* again: nothing to do */
     fresh(); core();                                                    /* left by v3.2 or by the skip */
     CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c) && as_wanted());
     fresh(); core(); put(CAVE_AT, CAVE_PATCHED, CAVE_LEN);              /* a cave without its hook */
     CHECK(run() && WROTE(0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted());
-    fresh(); all_five(); set_av(AVMGR_V_MODE, V_MODE_1080I);                       /* undoing is never refused */
-    CHECK(run() && WROTE(0x42cac1, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
+    fresh(); all_five(); set_av(AVMGR_V_MODE, V_MODE_1080I);            /* jt[1] restore is 4-byte atomic */
+    CHECK(run() && WROTE(0x4d41b8, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
     for (int quiet = 0; quiet < 2; quiet++) {                           /* the hook stays: so does the cave */
         fresh(); all_five(); bad_write_at = HOOK_AT; bad_write_says_ok = quiet;
         CHECK(!run() && !memcmp(real(CAVE_AT, CAVE_LEN), CAVE_PATCHED, CAVE_LEN));
-        CHECK(WROTE(0x42cac1) && *real(0x43e003, 1) == 0xeb);
+        CHECK(WROTE(0x4d41b8) && *real(0x43e003, 1) == 0xeb);
     }
+    /* Unpatcher also cleanly removes legacy v3.6-v3.12 0x42cac1 hook + cave. */
+    fresh(); core(); put(CAVE_AT, CAVE_V312, CAVE_LEN); put(LEGACY_1080I_AT, LEGACY_1080I_PATCHED, LEGACY_1080I_LEN);
+    CHECK(run() && WROTE(0x42cac1, 0x49b384, 0x43e003, 0x43fcc8, 0x433c5c) && as_wanted() && !unsafe);
     refusals(all_five);
     refusals(nothing);
     refusals(all_five_on_1320);
@@ -261,30 +290,19 @@ int main(void)
 
     expect_patched();
     fresh();
-    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c, 0x49b384, 0x42cac1) && as_wanted() && !unsafe && !menu_skipped);
+    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c, 0x49b384, 0x4d41b8) && as_wanted() && !unsafe && !menu_skipped);
     CHECK(backend_patch_check() == 1 && menu_hook_in_place());
     CHECK(run() && untouched());
-    fresh(); core();                                                    /* v3.2 is in place */
-    CHECK(run() && WROTE(0x49b384, 0x42cac1) && as_wanted());
-    for (uint32_t mode = 0; mode < 20; mode++) {                        /* only 1440p is held back */
+    fresh(); core();                                                    /* v3.2 / v3.12-skipped is in place */
+    CHECK(run() && WROTE(0x49b384, 0x4d41b8) && as_wanted());
+    /* v3.14: jt[1] at 0x4d41b8 is 4-byte atomic, so EVERY v_mode (including 1080i!) installs all 5 sites immediately. */
+    for (uint32_t mode = 0; mode < 20; mode++) {
         fresh(); set_av(AVMGR_V_MODE, mode);
-        CHECK(run() && (mode == V_MODE_1080I ? write_count == 3 && menu_skipped : write_count == 5 && as_wanted() && !menu_skipped));
+        CHECK(run() && write_count == 5 && as_wanted() && !menu_skipped && !unsafe && menu_hook_in_place());
     }
-
-    /* 1440p is selected: sites 1 to 3 and the service go on, the hook waits for the next load. */
-    fresh(); set_av(AVMGR_V_MODE, V_MODE_1080I);
-    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c) && menu_skipped && strstr(told, "the menu hook is installed automatically when Settings leaves 1080i"));
-    CHECK(!memcmp(real(CAVE_VA, CAVE_WIN), REAL_CAVE, CAVE_WIN) && !memcmp(real(HOOK_VA, HOOK_WIN), REAL_HOOK, HOOK_WIN));
-    CHECK(backend_patch_check() == 1 && !menu_hook_in_place());
-    CHECK(run() && untouched() && menu_skipped);
-    set_av(AVMGR_V_MODE, 4);
-    CHECK(run() && WROTE(0x49b384, 0x42cac1) && as_wanted() && !menu_skipped);
-    set_av(AVMGR_V_MODE, V_MODE_1080I);                                            /* already hooked: nothing to skip */
-    CHECK(run() && untouched() && !menu_skipped && menu_hook_in_place());
-    fresh(); v_mode_after_cave = V_MODE_1080I;                                     /* selected between the two writes */
-    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c, 0x49b384) && menu_skipped && !unsafe);
-    fresh(); core(); put(HOOK_AT, HOOK_PATCHED, HOOK_LEN); set_av(AVMGR_V_MODE, V_MODE_1080I);     /* a hook without its cave */
-    CHECK(run() && WROTE(0x49b384) && as_wanted());
+    /* Switching to v_mode=1 between cave and jt[1] write is also safe and completes atomically. */
+    fresh(); v_mode_after_cave = V_MODE_1080I;
+    CHECK(run() && WROTE(0x43e003, 0x43fcc8, 0x433c5c, 0x49b384, 0x4d41b8) && as_wanted() && !menu_skipped && !unsafe);
 
     /* Writes that fail, or say they went through and did not. */
     for (int quiet = 0; quiet < 2; quiet++) {
@@ -312,13 +330,13 @@ int main(void)
     CHECK(strstr(line, " s4=cc s5=orig vm=19 c1440=1 ") && strlen(line) + 90 < 383);
     all_five(); memset(av_mem, 0xff, sizeof(av_mem));                   /* the longest it gets */
     backend_status_extra(line, sizeof(line));
-    CHECK(strstr(line, " s4=cave s5=jmp vm=4294967295 ") && strlen(line) + 90 < 383);
+    CHECK(strstr(line, " s4=cave s5=jt1 vm=4294967295 ") && strlen(line) + 90 < 383);
     CHECK((logfile = tmpfile()) != NULL);
     set_av(AVMGR_V_MODE, V_MODE_1080I); set_av(AVMGR_1440P_CONFIRMED, 3); set_av(AVMGR_V_COLOR_DEPTH, 1); set_av(AVMGR_V_HDR, 0);
     backend_diag("test");
     { static char log[8192]; rewind(logfile); log[fread(log, 1, sizeof(log) - 1, logfile)] = 0;
-      CHECK(strstr(log, "0x49b384 : cave") && strstr(log, "0x42cac1 : jmp"));
-      CHECK(strstr(log, "v_mode=1 (+0x2c30) 1440p_confirmed=3 (+0x2cb0) color_depth=1 (+0x2c38) hdr=0 (+0x2c44)")); }
+      CHECK(strstr(log, "0x49b384 : cave") && strstr(log, "0x4d41b8 : jt1"));
+      CHECK(strstr(log, "owner  +0x8340:") && strstr(log, "v_mode=1 (+0x2c30) 1440p_confirmed=3 (+0x2cb0) color_depth=1 (+0x2c38) hdr=0 (+0x2c44)")); }
     fclose(logfile); logfile = NULL;
     /* v3.11: verify uw_kmem bypasses pthread while disabled (CRT startup/teardown) and locks when enabled. */
     {

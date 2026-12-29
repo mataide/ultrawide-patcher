@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds builds/uw-patcher_<version>.elf and builds/uw-unpatcher_<version>.elf from uw-patcher.c, after testing
-# the service and the five-site logic on the PC. SDK is a ps5-payload-sdk.
+# the service, the five-site logic, the label and the interface on the PC. SDK is a ps5-payload-sdk.
 # <version> is VERSION in uw-patcher.c: Payload Manager shows the version it finds in the file name.
 # Also writes payloads.json, the Payload Manager catalog entry for these two files. It stays beside
 # this script: the address people add in Payload Manager points there. icons.json, made from icons/*.svg,
@@ -22,11 +22,14 @@ wraps=()
 for f in mdbg_copyout mdbg_copyin kernel_copyout kernel_copyin kernel_get_proc kernel_proc_copyin kernel_proc_copyout kernel_get_vmem_protection kernel_mprotect kernel_dynlib_dlsym; do
     wraps+=(-Wl,--wrap=$f)
 done
+./mk-uw-ui-cave.sh | cmp - uw_ui_cave.h || { echo "uw_ui_cave.h is not from uw_ui_cave.S: run ./mk-uw-ui-cave.sh > uw_ui_cave.h" >&2; exit 1; }
 for check in address,undefined thread; do
     cc -std=gnu11 "${flags[@]}" -fsanitize=$check -fno-sanitize-recover=all "${wraps[@]}" test-uw-daemon.c -o "$work/test"
     setarch -R "$work/test"
     cc -std=gnu11 "${flags[@]}" -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all "${wraps[@]}" test-uw-label.c -o "$work/label"
     setarch -R "$work/label"
+    cc -std=gnu11 "${flags[@]}" -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all "${wraps[@]}" test-uw-ui.c -o "$work/ui"
+    setarch -R "$work/ui"
     for tool in "" -DUNPATCH; do
         cc -std=gnu11 "${flags[@]}" $tool -Ihost-stubs -fsanitize=$check -fno-sanitize-recover=all "${wraps[@]}" test-uw-sites.c -o "$work/sites"
         setarch -R "$work/sites"
@@ -53,7 +56,7 @@ cat > payloads.json <<EOF
       "name": "UW Patcher",
       "filename": "$patcher",
       "url": "$repo/releases/download/$version/$patcher",
-      "description": "Native ultrawide HDMI output (21:9 and 32:9). Firmware 13.xx, tested on 13.40 only. Stays running until the console restarts.",
+      "description": "Native ultrawide HDMI output (21:9 and 32:9), with an undistorted PS5 interface in 21:9. Firmware 13.xx, tested on 13.40 only. Stays running until the console restarts.",
       "version": "$version",
       "category": "Utilities & Tools",
       "checksum": "$(sha "$out/$patcher")",

@@ -191,11 +191,13 @@ static pid_t uwl_find_shellui(void)
 {
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
     size_t size = 0;
-    uint8_t *procs;
+    uint8_t *procs = NULL;
     pid_t pid = -1;
     if (sysctl(mib, 4, NULL, &size, NULL, 0) || !(procs = malloc(size += size / 4)) ||
-        sysctl(mib, 4, procs, &size, NULL, 0))
+        sysctl(mib, 4, procs, &size, NULL, 0)) {
+        free(procs);
         return -1;
+    }
     for (uint8_t *at = procs; at + sizeof(int) <= procs + size;) {
         struct kinfo_proc *p = (struct kinfo_proc *)at;
         if (p->ki_structsize <= 0) break;

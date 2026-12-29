@@ -4,18 +4,30 @@
 
 Native ultrawide HDMI output for the PS5. UW Patcher is a payload that lets the console send real 21:9 and 32:9 modes, such as 3440x1440, to a monitor that supports them.
 
-> **Firmware 13.xx. ** See [Firmware support](#firmware-support).
-
+> **Firmware 13.xx, tested on 13.40 only.** See [Firmware support](#firmware-support).
 
 ## What it does
 
 - **1080i in PS5 Settings becomes 3440x1440** at 59.94 Hz, if the monitor reports 21:9 support. Otherwise the option still sends 1080i. 1440p and the other options stay as they are.
-- **Settings shows the option as "3440x1440"** . The new text appears even if the monitor has no 21:9 support.
+- **Settings shows the option as "3440x1440".** The new text appears even if the monitor has no 21:9 support.
+- **The PS5 interface is no longer stretched in 21:9.** See [The interface in 21:9](#the-interface-in-219).
 - **Homebrew can ask for an ultrawide mode** through a small service on the console, and go back to the previous mode afterwards.
 
 All changes are in memory. Restarting the console removes them, so load the patcher again after each restart.
 
-It changes the HDMI signal only. It does not add ultrawide support to games.
+It does not add ultrawide support to games.
+
+### The interface in 21:9
+
+The PS5 draws its interface in 16:9 and stretches it to fill a 21:9 screen. On firmware 13.40, UW Patcher corrects this: text, icons and menus keep their shape, the content sits in the middle and there are no black bars.
+
+It turns on by itself when the output is 21:9 and off when it is not. Game pictures are not changed, and neither are the 32:9 modes.
+
+Known limits:
+
+- The background art of the home screen is about a third too wide.
+- Control Center darkens only the middle of the screen, not the sides.
+- PlayStation Store, Media Gallery and the on-screen keyboard have not been checked.
 
 ### Modes
 
@@ -52,10 +64,12 @@ It changes the HDMI signal only. It does not add ultrawide support to games.
 1. Load UW Patcher. The notification should say:
 
    ```
-   uw-patcher v3.x: patch=ok ipmi=ok menu1080i=on lbl=ok, 127.0.0.1:9440
+   uw-patcher v3.x: patch=ok ipmi=ok menu1080i=on lbl=ok ui=on, 127.0.0.1:9440
    ```
 
    `lbl=watch` means the Settings text has not been changed yet: the patcher is still waiting for the Settings app. `lbl=off` is normal on firmware other than 13.40.
+
+   `ui` is the interface: `on` means adjusted, `idle` that the output is not 21:9, `wait` that the patcher is still trying (the log says why), `stopped` that it gave up because the interface restarted twice right after the change. `off` is normal on firmware other than 13.40.
 
 2. In PS5 Settings, choose **3440x1440** (shown as **1080i** if the text was not changed), or start a homebrew that asks for an ultrawide mode.
 
@@ -69,6 +83,7 @@ To undo everything without restarting, load **UW Unpatcher**.
 | `menu1080i=skipped` | An older version is still patched in and 1080i is selected. Choose another resolution, or restart the console and load UW Patcher again. |
 | You choose 3440x1440 but get 1080i | The monitor doesn't report 21:9 support. Check its input and HDMI settings, and the cable. |
 | A resolution chosen in Settings has no effect after replacing an older version | Restart the console once. |
+| The interface is stretched in 3440x1440 | Read the lines starting with `ui:` in the log. If Display Area in Settings is not at its largest, set it to the largest. |
 | `firmware 13.xx is not compatible` | Nothing was changed. Please [report it](#firmware-support). |
 | `patch=FAILED` | Check that the firmware is 13.xx, then read `/data/pc5-uw-patcher/summary.txt`. |
 | `ipmi=FAILED` | The patcher can't reach the console's video service, so homebrew can't change modes. Restart the console and try again. |

@@ -2,3 +2,5 @@
 *.sh text eol=lf
 # icons.json is made from their exact bytes
 *.svg text eol=lf
+# build-uw-patcher.sh compares it with what mk-uw-ui-cave.sh prints
+uw_ui_cave.h text eol=lf

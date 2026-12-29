@@ -329,8 +329,17 @@ int main(void)
     backend_status_extra(line, sizeof(line));
     CHECK(strstr(line, " s4=cc s5=orig vm=19 c1440=1 ") && strlen(line) + 90 < 383);
     all_five(); memset(av_mem, 0xff, sizeof(av_mem));                   /* the longest it gets */
+    uwi_say_state(UWI_GAVE_UP);
     backend_status_extra(line, sizeof(line));
-    CHECK(strstr(line, " s4=cave s5=jt1 vm=4294967295 ") && strlen(line) + 90 < 383);
+    CHECK(strstr(line, " s4=cave s5=jt1 vm=4294967295 ") && strstr(line, " lblv=315 ui=stopped") && strlen(line) + 90 < 383);
+    uwi_say_state(UWI_OFF);
+    /* The interface is adjusted for the 21:9 modes only. */
+    for (int id = -1; id <= 96; id++) {
+        uw_ui_wide(2);
+        tell_ui(id);
+        CHECK(uwi_wide == (id < 0 ? 2 : id >= 80 && id <= 85));
+    }
+    uw_ui_wide(0);
     CHECK((logfile = tmpfile()) != NULL);
     set_av(AVMGR_V_MODE, V_MODE_1080I); set_av(AVMGR_1440P_CONFIRMED, 3); set_av(AVMGR_V_COLOR_DEPTH, 1); set_av(AVMGR_V_HDR, 0);
     backend_diag("test");

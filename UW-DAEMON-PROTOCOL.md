@@ -55,6 +55,10 @@ connection is tried again at the next mode change.
 `prev` is the mode RESTORE returns to (-1: none saved). `w`, `h` and `hz` are 0 for a mode the daemon has
 no entry for.
 
+More fields follow and may change between versions, so ignore the ones you don't know. `ui` is the PS5
+interface in the 21:9 modes: `on` (not stretched), `idle` (the output is not 21:9), `wait`, `stopped` or `off`.
+It only affects the system screens, not the picture of a game. Leaving a 21:9 mode or QUIT undoes it.
+
 ### MODES
     > MODES
     < OK 80:2560x1080@59.94 83:2560x1080@119.88 81:3440x1440@59.94 84:3440x1440@119.88 82:5120x2160@59.94 85:5120x2160@119.88 86:3840x1080@59.94 89:3840x1080@119.88 87:5120x1440@59.94 90:5120x1440@119.88 88:7680x2160@59.94

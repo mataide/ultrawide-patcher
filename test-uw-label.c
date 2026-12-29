@@ -59,6 +59,8 @@ static int shell_pid = PID, map_there = 1;
 static unsigned long writes[64], reads;
 static int write_count;
 static unsigned long fail_at;       /* kernel_proc_copyin fails at this address */
+static unsigned long lie_at;        /* ... says it wrote there, and did not */
+static size_t longest_read;         /* mdbg_copyout fails above this, 0: no limit */
 
 const off_t KERNEL_OFFSET_PROC_P_VMSPACE = 0x200;
 unsigned long KERNEL_OFFSET_VMSPACE_P_ROOT = 0x1d0;
@@ -102,7 +104,7 @@ int mdbg_copyout(pid_t pid, intptr_t from, void *to, size_t len)
 {
     const uint8_t *at = real((unsigned long)from, len);
     reads++;
-    if (pid != shell_pid || !at) return -1;
+    if (pid != shell_pid || !at || (longest_read && len > longest_read)) return -1;
     memcpy(to, at, len);
     return 0;
 }
@@ -118,7 +120,7 @@ int kernel_proc_copyin(pid_t pid, const void *from, intptr_t to, size_t len)
     uint8_t *at = real((unsigned long)to, len);
     if (pid != shell_pid || !at || (unsigned long)to == fail_at) return -1;
     if (write_count < 64) writes[write_count++] = (unsigned long)to;
-    memcpy(at, from, len);
+    if ((unsigned long)to != lie_at) memcpy(at, from, len);
     return 0;
 }
 int sysctl(const int *name, unsigned count, void *out, size_t *size, const void *in, size_t in_size)
@@ -136,6 +138,7 @@ enum { NSITES = sizeof(DUMP_SITES) / sizeof(DUMP_SITES[0]) };
 static uint8_t want[REGION_LEN];
 
 /* A bundle as loaded from the dump, its payload at region + page_off. */
+#define TEST_OFF 0x4b30ul   /* v3.8: console layout, 1 MB boundary + 0x4000 + 0xb30 */
 static unsigned long load_at(struct fake_region *r, unsigned long page_off)
 {
     uint8_t *base = r->mem + page_off;
@@ -147,7 +150,7 @@ static unsigned long load_at(struct fake_region *r, unsigned long page_off)
     r->prot = 3;
     return r->va + page_off;
 }
-static unsigned long load(struct fake_region *r) { return load_at(r, UWL_PAYLOAD_PAGE_OFF); }
+static unsigned long load(struct fake_region *r) { return load_at(r, TEST_OFF); }
 static void fresh(void)
 {
     A.mapped = B.mapped = 0;
@@ -155,7 +158,8 @@ static void fresh(void)
     map_there = 1;
     write_count = 0;
     reads = 0;
-    fail_at = 0;
+    fail_at = lie_at = 0;
+    longest_read = 0;
     logged[0] = 0;
     fake_ms = 100000;
     /* the watcher as a new process has it */
@@ -166,6 +170,8 @@ static void fresh(void)
     uwl_stop_on_match = uwl_early_stopped = uwl_missing_logged = uwl_map_fail_logged = 0;
     uwl_first_notified = uwl_have_last = 0;
     uwl_shell_pid = -1;
+    uwl_nlasts = 0; uwl_search_since_ms = -1; uwl_pass_tier = 0; uwl_next_page_ms = 0; uwl_next_full_ms = 0;
+    uwl_stat_last_hits = uwl_stat_aligned = uwl_stat_page = uwl_stat_fulltier = uwl_stat_aligned_passes = 0;
     uwl_last_full = uwl_last_verify = 0;
     uwl_full_scans = uwl_patches = uwl_repatches = uwl_last_base = 0;
 }
@@ -185,8 +191,8 @@ static int region_is(const struct fake_region *r, unsigned long page_off, int pa
         for (int s = 0; s < NSITES; s++) memcpy(want + page_off + uwl_sites[s].off, uwl_sites[s].patched, uwl_sites[s].len);
     return !memcmp(r->mem, want, REGION_LEN);
 }
-static int is_patched(const struct fake_region *r) { return region_is(r, UWL_PAYLOAD_PAGE_OFF, 1); }
-static int is_original(const struct fake_region *r) { return region_is(r, UWL_PAYLOAD_PAGE_OFF, 0); }
+static int is_patched(const struct fake_region *r) { return region_is(r, TEST_OFF, 1); }
+static int is_original(const struct fake_region *r) { return region_is(r, TEST_OFF, 0); }
 static uint8_t *site_mem(unsigned long base, int s) { return real(base + uwl_sites[s].off, uwl_sites[s].len); }
 
 /* ---- the tests ---- */
@@ -219,7 +225,7 @@ static void patches_once(void)
     fresh();
     const unsigned long base = load(&A);
     tick(0);
-    CHECK(is_patched(&A) && uwl_nheld == 1 && uwl_patches == 1);
+    CHECK(is_patched(&A) && uwl_nheld == 1 && uwl_patches == 1 && uwl_label_ok);
     CHECK(strstr(logged, "signature seen") && strstr(logged, "PATCHED NPXS40008"));
     /* the strings first, the bytecode that uses them last; the two 1440p sites are not written */
     static const int order[] = { 0, 1, 2, 5, 6, 7, 8 };
@@ -250,7 +256,7 @@ static void refuses_unknown_bytes(void)
             site_mem(base, s)[k] ^= 0x80;
             tick(0);
             tried++;
-            refused += !write_count;   /* v3.7: the copy stays tracked, but nothing is written */
+            refused += !write_count && !uwl_label_ok;   /* v3.7: the copy stays tracked, but nothing is written */
         }
     CHECK(tried == 148 && refused == tried);
     /* and the undo leaves such a copy alone too, and says it failed */
@@ -282,20 +288,22 @@ static void refuses_other_bundles(void)
     CHECK(!write_count);
 }
 
-/* Settings not open: searched again, but a full scan at most once per second. */
-static void rescans_every_second(void)
+/* Settings not open: searched again, but a full scan no more often than UWL_FULL_EVERY_MS. */
+static void rescans_no_more_than_the_limit(void)
 {
     fresh();
     A.mapped = 1; A.prot = 3; memset(A.mem, 0, REGION_LEN);
     tick(0);
-    const long full = uwl_stat_full;
-    reads = 0; tick(50); tick(50);
-    CHECK(reads == 0 && uwl_stat_full == full);
-    tick(1000);
-    CHECK(uwl_stat_full == full + 1);
+    reads = 0; tick(20);
+    CHECK(reads > 0 && uwl_stat_aligned_passes > 0 && !uwl_label_ok);   /* v3.8: aligned tier every poll */
+    CHECK(!strstr(logged, "scan(full)") && !strstr(logged, "scan(page-4k)"));
+    tick(UWL_PAGE_AFTER_MS); tick(20);      /* the pass starts on one poll and ends on the next */
+    CHECK(strstr(logged, "scan(page-4k) found=0"));
+    tick(UWL_FULL_AFTER_MS); tick(20);
+    CHECK(strstr(logged, "scan(full) found=0"));
     const unsigned long base = load(&A);    /* Settings opens in that memory */
-    tick(200);                              /* next full scan, at most 200 ms later */
-    CHECK(is_patched(&A) && uwl_copies[0].base == base);
+    tick(20);
+    CHECK(is_patched(&A) && uwl_copies[0].base == base && uwl_label_ok);
     CHECK(strstr(logged, "after signature seen"));
 }
 
@@ -317,7 +325,7 @@ static void keeps_a_copy_while_its_bytes_are_there(void)
     CHECK(is_patched(&A) && strstr(logged, "RE-PATCHED"));
     A.mapped = 0;                           /* really gone */
     tick(20);
-    CHECK(uwl_ncopies == 0 && strstr(logged, "signature gone"));
+    CHECK(uwl_ncopies == 0 && !uwl_label_ok && strstr(logged, "signature gone"));
 }
 
 static void finds_a_payload_at_another_offset(void)
@@ -325,7 +333,17 @@ static void finds_a_payload_at_another_offset(void)
     fresh();
     load_at(&A, 0xc30);
     tick(0);
-    CHECK(region_is(&A, 0xc30, 1) && uwl_nheld == 1);
+    CHECK(!uwl_nheld);                      /* v3.8: not on the aligned tier */
+    for (int i = 0; i < 200 && !uwl_nheld; i++) tick(50);
+    CHECK(region_is(&A, 0xc30, 1) && uwl_nheld == 1 && strstr(logged, "tier=full"));
+
+    /* 4 KB boundary + 0xb30, not 1 MB aligned: the page-4k tier */
+    fresh();
+    load_at(&A, 0x3b30);
+    tick(0);
+    CHECK(!uwl_nheld);
+    for (int i = 0; i < 200 && !uwl_nheld; i++) tick(50);
+    CHECK(region_is(&A, 0x3b30, 1) && uwl_nheld == 1 && strstr(logged, "tier=page-4k"));
 }
 
 static void follows_the_bundle(void)
@@ -338,8 +356,9 @@ static void follows_the_bundle(void)
     CHECK(is_patched(&A) && uwl_repatches == 1);
 
     A.mapped = 0; load(&B);                 /* unloaded, then loaded elsewhere */
-    tick(250); tick(500);
-    CHECK(is_patched(&B) && uwl_nheld == 1 && uwl_held[0].base == VA_B + UWL_PAYLOAD_PAGE_OFF);
+    tick(20); tick(20);
+    CHECK(is_patched(&B) && strstr(logged, "tier=aligned-1m"));
+    CHECK(is_patched(&B) && uwl_nheld == 1 && uwl_held[0].base == VA_B + TEST_OFF);
 
     shell_pid = PID + 1; load(&B);          /* SceShellUI started again */
     tick(UWL_PID_CHECK_MS);
@@ -362,6 +381,67 @@ static void retries_a_failed_write(void)
     CHECK(is_patched(&A) && uwl_nheld == 1);
 }
 
+/* A bundle that an earlier uw-patcher already changed: nothing to write, and STATUS says ok. */
+static void accepts_a_patched_copy(void)
+{
+    fresh();
+    const unsigned long base = load(&A);
+    for (int s = 0; s < UWL_NSITES; s++) memcpy(site_mem(base, s), uwl_sites[s].patched, uwl_sites[s].len);
+    tick(0);
+    CHECK(!write_count && uwl_label_ok && strstr(logged, "already patched"));
+}
+
+/* A write that reports success and changes nothing is found by reading back. */
+static void does_not_trust_a_write(void)
+{
+    fresh();
+    const unsigned long base = load(&A);
+    lie_at = base + uwl_sites[5].off;
+    tick(0);
+    CHECK(!uwl_label_ok && strstr(logged, "VERIFY FAIL"));
+    lie_at = 0;
+    tick(2000);
+    CHECK(is_patched(&A) && uwl_label_ok);
+}
+
+/* Where a 1 MB read fails, the region is read page by page. */
+static void reads_by_page_when_a_chunk_fails(void)
+{
+    fresh();
+    load(&A);
+    longest_read = 0x2000;
+    tick(0);
+    CHECK(is_patched(&A) && uwl_label_ok);   /* v3.8: the aligned tier reads 32 bytes, unaffected */
+}
+
+
+/* v3.8: after "signature gone", the same base is checked every poll, even while a fallback runs. */
+static void reloads_at_the_last_base_are_seen_at_once(void)
+{
+    fresh();
+    load(&A);
+    tick(0);
+    CHECK(is_patched(&A) && strstr(logged, "tier=aligned-1m") && strstr(logged, "RNPSHEDR at base-0xb30"));
+    memset(A.mem, 0x5a, REGION_LEN);        /* signature gone, memory reused */
+    tick(20);
+    CHECK(uwl_ncopies == 0 && strstr(logged, "signature gone"));
+    logged[0] = 0;
+    load(&A);
+    tick(20);
+    CHECK(is_patched(&A) && strstr(logged, "tier=last-known"));
+}
+
+/* The RNPSHEDR magic sits 0xb30 before the payload in the console layout. */
+static void reports_the_container_header(void)
+{
+    fresh();
+    const unsigned long base = load(&A);
+    memcpy(real(base - 0xb30, 8), "RNPSHEDR", 8);
+    tick(0);
+    CHECK(strstr(logged, "RNPSHEDR at base-0xb30: yes") && strstr(logged, "base&0xfffff=0x04b30"));
+    CHECK(strstr(logged, "sites at first sight"));
+}
+
 static void undoes_everything(void)
 {
     fresh();
@@ -371,10 +451,10 @@ static void undoes_everything(void)
     tick(1000);
     CHECK(is_patched(&A));
     GAP(is_patched(&B), "a second copy is not patched while the first one is still held");
-    if (!is_patched(&B)) CHECK(!uwl_apply_one(PID, VA_B + UWL_PAYLOAD_PAGE_OFF, 0));
+    if (!is_patched(&B)) CHECK(!uwl_apply_one(PID, VA_B + TEST_OFF, 0));
     write_count = 0;
     CHECK(uw_label_unpatch_all() && is_original(&A) && is_original(&B));
-    CHECK(write_count == 14 && writes[0] == VA_A + UWL_PAYLOAD_PAGE_OFF + uwl_sites[8].off);    /* bytecode first */
+    CHECK(write_count == 14 && writes[0] == VA_A + TEST_OFF + uwl_sites[8].off);    /* bytecode first */
     write_count = 0;
     CHECK(uw_label_unpatch_all() && !write_count);
     shell_pid = -1;
@@ -412,6 +492,18 @@ static void stops_the_old_patcher(void)
     CHECK(!strcmp(heard, "QUIT\n") && strstr(logged, "stopped legacy") && strstr(logged, "(replied)"));
 }
 
+/* The thread the console runs. Last: it does not end. Not under TSan, which rightly reports that
+ * uwl_label_ok, only volatile, passes from this thread to its reader without synchronisation. */
+static void the_thread_patches(void)
+{
+#ifndef __SANITIZE_THREAD__
+    fresh();
+    load(&A);
+    uw_label_start();                       /* returns once the first pass has patched */
+    CHECK(uwl_thread_started && uwl_label_ok && is_patched(&A));
+#endif
+}
+
 int main(void)
 {
     table_against_the_dump();
@@ -419,13 +511,19 @@ int main(void)
     cleans_up_legacy();
     refuses_unknown_bytes();
     refuses_other_bundles();
-    rescans_every_second();
+    rescans_no_more_than_the_limit();
     keeps_a_copy_while_its_bytes_are_there();
     finds_a_payload_at_another_offset();
     follows_the_bundle();
     retries_a_failed_write();
+    accepts_a_patched_copy();
+    does_not_trust_a_write();
+    reads_by_page_when_a_chunk_fails();
+    reloads_at_the_last_base_are_seen_at_once();
+    reports_the_container_header();
     undoes_everything();
     stops_the_old_patcher();
+    the_thread_patches();
     printf("test-uw-label: %d checks, %d failed, %d known gaps\n", checks, failed, gaps);
     return failed != 0;
 }

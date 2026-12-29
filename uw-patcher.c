@@ -77,7 +77,7 @@
 #define TESTED_FW   0x13400002u
 #define FW_MAJOR    0x13u           /* v3.5: every 13.xx is tried, see anchors[] */
 #define REPORT_URL  "github.com/mataide/ultrawide-patcher/issues"
-#define VERSION     "v3.7"
+#define VERSION     "v3.8"
 
 #ifdef UNPATCH
 #  define OUT  "/data/pc5-uw-unpatcher"
@@ -1105,10 +1105,94 @@ static void backend_diag(const char *when)
 
 /* Compact copy of the same state, appended to the STATUS reply. Kept short: the client's
  * reply line holds 383 characters. */
-/* v3.6: Settings is on 1080i (labeled 3440x1440) and the menu hook is in place, so mode 81 is the console's own choice. */
+/* 1 when the monitor copy mode negotiation reads (AvManager+0x3b20, the cave's rsi) offers 21:9. */
+static int monitor_offers_219(void)
+{
+    uint8_t cap = 0;
+    if (!addresses_ok() || target_pid < 0 || read_mem(target_pid, AVMGR_VA + AVMGR_MON_USED + MON_CAP_392, &cap, 1))
+        return -1;
+    return (cap & 4) != 0;
+}
+
+/* v3.6: Settings is on 1080i (labeled 3440x1440) and the menu hook is in place, so mode 81 is the console's own choice.
+ * v3.8: also when the hook was skipped because 1080i was selected at startup, if the monitor offers 21:9: the
+ * daemon then puts mode 81 on screen itself (backend_tick). */
 static int backend_menu_ultrawide(void)
 {
-    return menu_hook_in_place() && read_v_mode() == V_MODE_1080I;
+    if (read_v_mode() != V_MODE_1080I) return 0;
+    return menu_hook_in_place() || monitor_offers_219() == 1;
+}
+
+/* v3.8: the 0x42cac1 hook only acts on new mode requests. If Settings is already on 1080i when uw-patcher
+ * starts (after boot, for one), the output stays real 1080i until the user leaves 1080i and comes back.
+ * While Settings is on 1080i, the output is not ultrawide and the monitor offers 21:9, ask the AV service
+ * for mode 81 through the same path as SET. Runs on the server thread while idle, never beside a client
+ * command's worker call. Failures back off (2 s doubling to 30 s). Once mode 81 was applied for this stay
+ * on 1080i, it is asked again only if the console went back to real 1080i (mode 4), so a mode a program
+ * asked for meanwhile is not fought; a Settings choice other than 1080i is never touched. */
+#define UW_1080I_MODE 4
+static int uw_boot_applied;
+static int uw_boot_fails;
+static long uw_boot_next_ms;
+static int uw_boot_logged_nocap;
+static int uw_boot_startup = 1;
+
+static void backend_tick(void)
+{
+    /* The hook skipped at startup can be written once Settings leaves 1080i. */
+    if (menu_skipped && !menu_hook_in_place()) {
+        const int vm = read_v_mode();
+        if (vm >= 0 && vm != V_MODE_1080I) {
+            say("1080i menu hook was skipped at startup and Settings is now v_mode=%d: installing it", vm);
+            (void)apply_patch();
+            say("  1080i menu    : %s", menu_hook_in_place() ? "sends 3440x1440" : "still not patched");
+        }
+    }
+    if (fw != TESTED_FW || uw_busy()) return;
+    const int vm = read_v_mode();
+    if (vm != V_MODE_1080I) {
+        if (vm >= 0) { uw_boot_applied = 0; uw_boot_fails = 0; uw_boot_next_ms = 0; uw_boot_logged_nocap = 0; }
+        uw_boot_startup = 0;
+        return;
+    }
+    const int active = backend_active();
+    if (active < 0 || active == UW_MODE_MENU_UW || uw_is_ultrawide(active)) {
+        if (active == UW_MODE_MENU_UW) uw_boot_applied = 1;
+        uw_boot_startup = 0;
+        return;
+    }
+    if (uw_boot_applied && active != UW_1080I_MODE) return;
+    const int cap = monitor_offers_219();
+    if (cap != 1) {
+        if (cap == 0 && !uw_boot_logged_nocap) {
+            say("%s: Settings is on 1080i, but the monitor does not offer 21:9 (+0x392 bit 2 clear): leaving 1080i",
+                uw_boot_startup ? "startup" : "watch");
+            uw_boot_logged_nocap = 1;
+        }
+        return;
+    }
+    if (backend_patch_check() != 1) return;
+    const long now = uw_now();
+    if (now < uw_boot_next_ms) return;
+    say("%s: Settings is on 1080i -> applying mode 81 (active=%d, monitor offers 21:9, menu hook %s)",
+        uw_boot_startup ? "startup" : "watch", active, menu_hook_in_place() ? "in place" : "not in place");
+    char out[160] = { 0 };
+    uw_set(uw_mode_by_id(UW_MODE_MENU_UW), uw_now() + UW_CALL_MS, out, sizeof(out) - 1);
+    uw_look();
+    if (uw.active == UW_MODE_MENU_UW) {
+        uw.prev = UW_MODE_MENU_UW;   /* Settings 1080i wants mode 81: RESTORE/QUIT go back to it */
+        uw_boot_applied = 1;
+        uw_boot_fails = 0;
+        say("%s: mode 81 applied (%s)", uw_boot_startup ? "startup" : "watch", out);
+    } else {
+        long backoff = 2000L << (uw_boot_fails > 4 ? 4 : uw_boot_fails);
+        if (backoff > 30000) backoff = 30000;
+        uw_boot_fails++;
+        uw_boot_next_ms = uw_now() + backoff;
+        say("%s: mode 81 not applied (%s, active=%d); next try in %ld ms", uw_boot_startup ? "startup" : "watch",
+            out, uw.active, backoff);
+    }
+    uw_boot_startup = 0;
 }
 
 /* v3.7: the label watcher runs on its own thread (uw_label_start); no server tick. */
@@ -1121,7 +1205,7 @@ static void backend_status_extra(char *out, size_t size)
                  diag_site_ok ? diag_site[0] : 0, diag_site_ok ? diag_site[1] : 0,
                  diag_site2_ok ? diag_site2 : 0, diag_site3_ok ? diag_site3 : 0,
                  diag_cave_state(), diag_hook_state(),
-                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=37" : "watch lblv=37") : "off lblv=37");
+                 fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=38" : "watch lblv=38") : "off lblv=38");
         return;
     }
     snprintf(out, size,
@@ -1141,7 +1225,7 @@ static void backend_status_extra(char *out, size_t size)
              rd32(diag_av + AVMGR_CUR_HDMI + 0x1c), backend_active(), rd32(diag_av + AVMGR_OWNER),
              diag_av[AVMGR_MON_USED + 0x78], diag_av[AVMGR_MON_USED + 0x358],
              rd16(diag_av + AVMGR_MON_USED + 0x350), rd16(diag_av + AVMGR_MON_USED + 0x354),
-             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=37" : "watch lblv=37") : "off lblv=37");
+             fw == TESTED_FW ? (uwl_label_ok ? "ok lblv=38" : "watch lblv=38") : "off lblv=38");
 }
 
 static void open_log(void)
@@ -1159,6 +1243,7 @@ int main(void)
         .change = backend_change, .active = backend_active, .log = backend_log,
         .diag = backend_diag, .status_extra = backend_status_extra,
         .menu_ultrawide = backend_menu_ultrawide,
+        .tick = backend_tick, .tick_ms = 500,
     };
     int result, patched;
     char text[256];
@@ -1172,12 +1257,12 @@ int main(void)
     /* Stop any standalone legacy uw-label-patcher on 127.0.0.1:9441 first. */
     uw_label_stop_legacy();
 
-    /* One at a time. If an older pre-v3.7 daemon (STATUS lacks lblv=37) is running (STATUS lacks lbl=), ask it to quit
+    /* One at a time. If an older pre-v3.8 daemon (STATUS lacks lblv=38) is running (STATUS lacks lbl=), ask it to quit
      * and take over port 9440 so the integrated label daemon and 1080i hook become active. */
     result = uw_hdmi_ping();
     if (result == UW_HDMI_OK || result == UW_HDMI_E_TIMEOUT) {
         int is_v36 = (uw_hdmi_request("STATUS\n", 2000) == UW_HDMI_OK &&
-                      strstr(uw_hdmi_last()->line, "lblv=37") != NULL);
+                      strstr(uw_hdmi_last()->line, "lblv=38") != NULL);
         if (!is_v36) {
             say("older uw-patcher on 127.0.0.1:%d: asking it to quit so " VERSION " takes over", UW_PORT);
             (void)uw_hdmi_request("QUIT\n", UW_HDMI_CHANGE_MS);

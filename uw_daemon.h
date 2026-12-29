@@ -69,9 +69,10 @@ struct uw_backend {
     void (*diag)(const char *when);
     /* Optional (v3.1): appends " key=value" tokens to the STATUS reply. */
     void (*status_extra)(char *out, size_t size);
-    /* Optional, read-only (v3.4): 1 when PS5 Settings is on 1440p (v_mode=6) and the menu hook
-     * that turns 1440p into 3440x1440@59.94 (mode 81) is in place. Then mode 81 is the mode the
-     * console is meant to be in, and SET saves it to restore to. */
+    /* Optional, read-only (v3.4, v3.6): 1 when PS5 Settings is on 1080i (v_mode=1, labeled
+     * 3440x1440 since v3.6) and the menu hook that turns 1080i into 3440x1440@59.94 (mode 81)
+     * is in place. Then mode 81 is the mode the console is meant to be in, and SET saves it to
+     * restore to. (Before v3.6 the menu hook was on 1440p, v_mode=6.) */
     int (*menu_ultrawide)(void);
     /* Optional (v3.6): called periodically on the server thread while idle (every tick_ms ms). */
     void (*tick)(void);
@@ -126,9 +127,9 @@ static const struct uw_mode *uw_mode_by_id(int id)
 
 static int uw_is_ultrawide(int id) { return id >= 80 && id <= 90; }
 
-enum { UW_MODE_MENU_UW = 81 };   /* 3440x1440@59.94, what Settings 1440p sends with the menu hook */
+enum { UW_MODE_MENU_UW = 81 };   /* 3440x1440@59.94, what Settings 1080i sends with the menu hook */
 
-/* The console is in mode 81 because Settings says 1440p, not because a program asked for it. */
+/* The console is in mode 81 because Settings says 1080i, not because a program asked for it. */
 static int uw_menu_ultrawide(void) { return uw.ops->menu_ultrawide && uw.ops->menu_ultrawide() == 1; }
 
 /* ---- the worker ---------------------------------------------------------------- */
@@ -276,11 +277,11 @@ static int uw_restore(long deadline, char *out, size_t size)
     }
     mode = uw_mode_by_id(uw.prev);
     if (mode && mode->id == UW_MODE_MENU_UW && uw.prev == UW_MODE_MENU_UW && uw_menu_ultrawide()) {
-        /* Saved by SET while Settings 1440p was sending mode 81: go back to it (v3.4). */
+        /* Saved by SET while Settings 1080i was sending mode 81: go back to it (v3.4). */
     } else if (!mode || uw_is_ultrawide(mode->id)) {
-        /* Nothing saved and mode 81 on screen from Settings 1440p: leave it (v3.4). */
+        /* Nothing saved and mode 81 on screen from Settings 1080i: leave it (v3.4). */
         if (uw.prev < 0 && uw.active == UW_MODE_MENU_UW && uw_menu_ultrawide()) {
-            uw_log("restore: mode 81 is what Settings 1440p sends, nothing asked");
+            uw_log("restore: mode 81 is what Settings 1080i sends, nothing asked");
             uw.ultrawide = 0;
             uw_reply(out, size, "OK mode=%d rc=0x0", uw.active);
             return 0;
@@ -346,7 +347,7 @@ static void uw_set(const struct uw_mode *mode, long deadline, char *out, size_t 
             if (uw_mode_by_id(uw.active) && !uw_is_ultrawide(uw.active))
                 uw.prev = uw.active;
             else if (uw.active == UW_MODE_MENU_UW && uw_menu_ultrawide())
-                uw.prev = UW_MODE_MENU_UW;  /* Settings 1440p put it there: go back to it */
+                uw.prev = UW_MODE_MENU_UW;  /* Settings 1080i put it there: go back to it */
             else
                 uw.prev = UW_MODE_1080P;    /* unknown, or a 21:9 mode nobody's Settings asked for */
             uw_log("saved mode %d to restore (active=%d)", uw.prev, uw.active);
